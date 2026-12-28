@@ -194,6 +194,11 @@ class CourseBatch(models.Model):
     mode = models.CharField(max_length=10, choices=Mode.choices, default=Mode.PHYSICAL)
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.UPCOMING)
     trainer = models.CharField(max_length=255, null=True, blank=True)
+    # Who chases this batch's dues (Dues page, requirement 9). For now it only groups and
+    # filters the Dues page; payment reminder calls still go to each lead's counselor.
+    dues_owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='dues_batches',
+    )
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

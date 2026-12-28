@@ -649,12 +649,18 @@ def _owing_enrollments(request):
         qs = qs.filter(lead__assigned_counselor__isnull=True)
     elif counselor and str(counselor).isdigit():
         qs = qs.filter(lead__assigned_counselor_id=int(counselor))
+    # Who chases the batch's dues (CourseBatch.dues_owner, requirement 9). 'none' = no one set.
+    owner = _query_param(request, 'dues_owner')
+    if owner == 'none':
+        qs = qs.filter(batch__dues_owner__isnull=True)
+    elif owner and str(owner).isdigit():
+        qs = qs.filter(batch__dues_owner_id=int(owner))
     qs = with_seat(qs)
     seat = _query_param(request, 'seat')
     if seat in SEAT_STATES:
         qs = filter_seat(qs, seat)
     return _ready_for_due_rows(qs.select_related(
-        'lead', 'lead__assigned_counselor', 'student', 'course', 'batch',
+        'lead', 'lead__assigned_counselor', 'student', 'course', 'batch', 'batch__dues_owner', 'current_batch',
     ))
 
 
@@ -670,6 +676,14 @@ def _who(enrollment):
         'course_name': enrollment.course.name,
         'batch': enrollment.batch_id,
         'batch_name': enrollment.batch.name if enrollment.batch else None,
+        # Where the student sits now, when it isn't the batch the money is on (moved batch).
+        'current_batch': enrollment.current_batch_id,
+        'current_batch_name': enrollment.current_batch.name if enrollment.current_batch_id else None,
+        'dues_owner': enrollment.batch.dues_owner_id if enrollment.batch else None,
+        'dues_owner_name': (
+            enrollment.batch.dues_owner.name if enrollment.batch and enrollment.batch.dues_owner_id else None
+        ),
+        'email': (student.email if student else None) or enrollment.lead.email,
         'counselor': counselor.id if counselor else None,
         'counselor_name': counselor.name if counselor else None,
         'seat_state': annotated_seat_state(enrollment),
@@ -700,12 +714,20 @@ def _owed_groups(results, key, name):
     return [{**g, 'owed': str(g['owed']), 'late': str(g['late'])} for g in rows]
 
 
+def _with_owner(groups, results):
+    """By-batch rows with the batch's dues owner (requirement 9)."""
+    owners = {r['batch']: (r['dues_owner'], r['dues_owner_name']) for r in results}
+    for g in groups:
+        g['dues_owner'], g['dues_owner_name'] = owners.get(g['batch'], (None, None))
+    return groups
+
+
 def who_owes_report(request):
     """Every student who owes money: how much, how much is late, and how late.
 
     Optional filters: course, batch (the money batch), counselor (an id, or
-    'none'), seat (seated, paused or none), late_only. by_counselor and by_batch
-    add the rows up.
+    'none'), dues_owner (an id, or 'none'), seat (seated, paused or none),
+    late_only. by_counselor and by_batch add the rows up.
     """
     today = timezone.localdate()
     late_only = _to_bool(_query_param(request, 'late_only'))
@@ -747,7 +769,7 @@ def who_owes_report(request):
             **{key: str(amount) for key, amount in buckets.items()},
         },
         'by_counselor': _owed_groups(results, 'counselor', 'counselor_name'),
-        'by_batch': _owed_groups(results, 'batch', 'batch_name'),
+        'by_batch': _with_owner(_owed_groups(results, 'batch', 'batch_name'), results),
         'results': [
             {
                 **r,

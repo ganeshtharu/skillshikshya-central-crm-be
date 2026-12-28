@@ -1,3 +1,4 @@
+from django.contrib.auth import get_user_model
 from decimal import Decimal
 
 from django.utils import timezone
@@ -165,10 +166,13 @@ class CourseBatchSerializer(serializers.ModelSerializer):
         queryset=Batch.objects.all(), many=True, write_only=True, required=False,
     )
 
+    dues_owner_name = serializers.CharField(source='dues_owner.name', read_only=True, default=None)
+
     class Meta:
         model = CourseBatch
         exclude = ['branch']
-        read_only_fields = ['coursebatch_id', 'created_at', 'updated_at', 'created_by']
+        # dues_owner is set with POST .../dues-owner/.
+        read_only_fields = ['coursebatch_id', 'created_at', 'updated_at', 'created_by', 'dues_owner']
 
     # The list view annotates these counts in one query; a single batch
     # (create, update) counts them here.
@@ -318,6 +322,14 @@ class CloseSerializer(serializers.Serializer):
     reason = serializers.CharField()
     close_anyway = serializers.BooleanField(required=False, default=False)
     send = serializers.BooleanField(required=False, allow_null=True, default=None, help_text=SEND_HELP)
+
+
+class DuesOwnerSerializer(serializers.Serializer):
+    """Who chases the batch's dues; null clears it."""
+
+    user = serializers.PrimaryKeyRelatedField(
+        queryset=get_user_model().objects.filter(is_active=True), allow_null=True,
+    )
 
 
 class CompleteShiftSerializer(serializers.Serializer):

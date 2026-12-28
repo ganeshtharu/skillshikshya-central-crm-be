@@ -1,6 +1,6 @@
 # Frontend guide: Feature Requirements, the items with no blockers
 
-This guide covers the backend work for the items in "Skill Shikshya Lead Management System – Feature Requirements 1 and 2" that depend on nothing else. The numbers are the requirement numbers. The full plan for all 30 items is in `feature-requirements/implementation_plan_artifacts/implementation_plan.md`.
+This guide covers the backend work for the items in "Skill Shikshya Lead Management System – Feature Requirements 1 and 2" that depend on nothing else. The numbers are the requirement numbers. The full plan for all 30 items is in `feature-requirements/implementation_plan_artifacts/implementation_plan.md`. Items 4, 6, 8, 9 and 15 are in `frontend-safe-items.md`.
 
 | # | What | Backend | Frontend work |
 |---|------|---------|---------------|

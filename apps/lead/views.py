@@ -1162,7 +1162,8 @@ class LeadViewSet(ReadRights, viewsets.ModelViewSet):
     @action(detail=False, methods=['post'], url_path='bulk-email')
     def bulk_email(self, request):
         """One email to each picked lead (at most 200), filled with its own details.
-        dry_run=true only says who would get it and what is missing."""
+        dry_run=true only says who would get it and what is missing. From the student
+        lists, send students or enrollments instead of (or with) leads: each means its lead."""
         from apps.lead import lead_mail
 
         body = BulkEmailSerializer(data=request.data)
@@ -1173,13 +1174,17 @@ class LeadViewSet(ReadRights, viewsets.ModelViewSet):
             self.get_queryset().filter(pk__in=data['leads']).select_related('branch').prefetch_related('contacts'),
             key=lambda lead: order[lead.pk],
         )
+        # Students picked on a student list who have no lead: listed, not emailed.
+        no_lead = data['no_lead']
         if data['dry_run']:
-            return Response(lead_mail.check_bulk(
+            return Response({**lead_mail.check_bulk(
                 leads, request.user, subject=data.get('subject', ''), body=data.get('body', ''),
-            ))
+            ), 'no_lead': no_lead})
         result = lead_mail.send_to_leads(
             leads, request.user, subject=data['subject'], body=data['body'], template=data.get('template'),
         )
+        result['skipped'] += [{'id': row['id'], 'name': row['name'], 'reason': 'No lead', 'student': True}
+                              for row in no_lead]
         return Response(result, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['get'], url_path=r'emails/(?P<email_id>\d+)')
@@ -1236,9 +1241,12 @@ class GlobalFollowUpViewSet(ReadRights, viewsets.ReadOnlyModelViewSet):
     ordering = ['-scheduled_at']
 
     def get_queryset(self):
-        return FollowUp.objects.select_related(
+        from apps.lead.followup_remarks import with_remarks
+
+        return with_remarks(FollowUp.objects.select_related(
             'lead', 'lead__primary_course', 'lead__source', 'assigned_to', 'enrollment__course', 'cancelled_by',
-        )
+            'updated_by',
+        ))
 
     def get_permissions(self):
         if self.action in ['list', 'retrieve', 'summary']:
@@ -1285,7 +1293,43 @@ class GlobalEnrollmentViewSet(ReadRights, viewsets.ReadOnlyModelViewSet):
     def get_permissions(self):
         if self.action in ['list', 'retrieve']:
             return [IsAuthenticated()]
+        if self.action == 'send_reminders':
+            return [IsAuthenticated(), needs('lead.change_enrollment')()]
         return [IsAuthenticated(), IsStaffOrHasPermission()]
+
+    @action(detail=False, methods=['post'], url_path='send-reminders')
+    def send_reminders(self, request):
+        """Email a payment reminder now to each picked student (Dues page, requirement 9).
+        Body: {"enrollments": [ids]} (at most 200). The same email as the student sheet's
+        Send reminder. Each comes back sent, or skipped with why."""
+        from apps.global_config.models import EmailLog
+        from apps.lead.lead_mail import BULK_LIMIT
+        from apps.lead.reminders import send_now
+
+        ids = request.data.get('enrollments')
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, int) for i in ids):
+            raise ValidationError({'enrollments': 'Pick at least one student.'})
+        ids = list(dict.fromkeys(ids))
+        if len(ids) > BULK_LIMIT:
+            raise ValidationError({'enrollments': f'Pick at most {BULK_LIMIT} students at a time.'})
+        found = {e.pk: e for e in Enrollment.objects.filter(pk__in=ids).select_related('lead', 'student')}
+        sent, skipped = [], []
+        for pk in ids:
+            enrollment = found.get(pk)
+            if enrollment is None:
+                skipped.append({'enrollment': pk, 'name': None, 'reason': 'Not found'})
+                continue
+            name = enrollment.student.full_name if enrollment.student_id else enrollment.lead.display_name
+            email = send_now(enrollment, user=request.user)
+            if email is None:
+                skipped.append({'enrollment': pk, 'name': name, 'reason': 'Nothing is left to pay'})
+            elif email.status == EmailLog.Status.SKIPPED:
+                skipped.append({'enrollment': pk, 'name': name, 'reason': 'No email address'})
+            elif email.status == EmailLog.Status.FAILED:
+                skipped.append({'enrollment': pk, 'name': name, 'reason': email.error or 'The email was not sent'})
+            else:
+                sent.append({'enrollment': pk, 'name': name, 'to': email.to_email})
+        return Response({'sent': len(sent), 'sent_to': sent, 'skipped': skipped})
 
 
 class GlobalPaymentViewSet(ReadRights, viewsets.ReadOnlyModelViewSet):
@@ -2384,9 +2428,11 @@ class FollowUpViewSet(ReadRights, viewsets.ModelViewSet):
     ordering = ['-scheduled_at']
 
     def get_queryset(self):
-        return FollowUp.objects.filter(lead_id=self.kwargs['lead_pk']).select_related(
-            'assigned_to', 'created_by', 'updated_by', 'enrollment__course', 'cancelled_by',
-        )
+        from apps.lead.followup_remarks import with_remarks
+
+        return with_remarks(FollowUp.objects.filter(lead_id=self.kwargs['lead_pk']).select_related(
+            'lead', 'assigned_to', 'created_by', 'updated_by', 'enrollment__course', 'cancelled_by',
+        ))
 
     # Saving a follow-up updates the lead's next follow-up and last contacted
     # dates (FollowUp.save). It goes to an active user.

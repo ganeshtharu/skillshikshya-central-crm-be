@@ -9,6 +9,7 @@ from apps.account.models import User
 from apps.workspace.models import Workspace
 from apps.callminutes.utils import format_duration, parse_duration_to_seconds
 from apps.course.models import BatchShift, Course, CourseBatch
+from apps.lead.followup_remarks import RemarksMixin
 from apps.lead.followup_complete import NEXT_CHOICES
 from apps.lead.origin import lead_origin
 from apps.lead.services import STATUS_CHOICES
@@ -1442,7 +1443,7 @@ class LeadActivitySerializer(serializers.ModelSerializer):
         return attrs
 
 
-class FollowUpSerializer(serializers.ModelSerializer):
+class FollowUpSerializer(RemarksMixin, serializers.ModelSerializer):
     assigned_to_name = serializers.CharField(source='assigned_to.name', read_only=True)
     cancelled_by_name = serializers.CharField(source='cancelled_by.name', read_only=True, default=None)
     created_by_name = serializers.CharField(source='created_by.name', read_only=True)
@@ -1537,7 +1538,7 @@ class CallRecordingSerializer(serializers.Serializer):
         return file
 
 
-class GlobalFollowUpSerializer(serializers.ModelSerializer):
+class GlobalFollowUpSerializer(RemarksMixin, serializers.ModelSerializer):
     lead_name = serializers.CharField(source='lead.display_name', read_only=True)
     # The name as saved (blank when there is none) and the username, apart.
     lead_full_name = serializers.CharField(source='lead.full_name', read_only=True, default='')
@@ -1879,7 +1880,12 @@ class SendEmailSerializer(EmailTextSerializer):
 
 
 class BulkEmailSerializer(EmailTextSerializer):
-    leads = serializers.ListField(child=serializers.IntegerField(), allow_empty=False)
+    """Who gets the email: lead ids, and/or (from the student lists, requirement 15)
+    student ids or enrollment ids, which mean their leads. At most 200 people in all."""
+
+    leads = serializers.ListField(child=serializers.IntegerField(), required=False, default=list)
+    students = serializers.ListField(child=serializers.IntegerField(), required=False, default=list)
+    enrollments = serializers.ListField(child=serializers.IntegerField(), required=False, default=list)
     dry_run = serializers.BooleanField(required=False, default=False)
 
     def validate_leads(self, value):
@@ -1891,6 +1897,13 @@ class BulkEmailSerializer(EmailTextSerializer):
         return value
 
     def validate(self, attrs):
+        from apps.lead.lead_mail import BULK_LIMIT, people_to_leads
+
+        if not (attrs['leads'] or attrs['students'] or attrs['enrollments']):
+            raise ValidationError({'leads': 'Pick at least one person.'})
+        attrs['leads'], attrs['no_lead'] = people_to_leads(attrs['leads'], attrs['students'], attrs['enrollments'])
+        if len(attrs['leads']) > BULK_LIMIT:
+            raise ValidationError({'leads': f'Pick at most {BULK_LIMIT} people at a time.'})
         # A check runs while the email is still being written.
         if attrs.get('dry_run'):
             return attrs

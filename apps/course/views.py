@@ -106,7 +106,9 @@ class CourseBatchViewSet(ReadRights, viewsets.ModelViewSet):
         """Batches with their seat counts, counted in the same query."""
         from apps.lead.models import Enrollment
 
-        return CourseBatch.objects.select_related('course', 'batch', 'learning_mode', 'created_by').prefetch_related(
+        return CourseBatch.objects.select_related(
+            'course', 'batch', 'learning_mode', 'created_by', 'dues_owner',
+        ).prefetch_related(
             'shifts__shift', 'shifts__completed_by',
         ).annotate(
             seats_taken=Count(
@@ -130,6 +132,21 @@ class CourseBatchViewSet(ReadRights, viewsets.ModelViewSet):
         from apps.course.delete_batch import delete_batch
 
         delete_batch(instance, user=self.request.user)
+
+    @action(detail=True, methods=['post'], url_path='dues-owner')
+    def dues_owner(self, request, *args, **kwargs):
+        """Who chases this batch's dues (Dues page › By batch). Body: {"user": id or null}."""
+        from apps.course.serializers import DuesOwnerSerializer
+
+        body = DuesOwnerSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        batch = self.get_object()
+        batch.dues_owner = body.validated_data['user']
+        batch.save(update_fields=['dues_owner', 'updated_at'])
+        return Response({
+            'batch': batch.pk, 'dues_owner': batch.dues_owner_id,
+            'dues_owner_name': batch.dues_owner.name if batch.dues_owner_id else None,
+        })
 
     @action(detail=True, methods=['get'])
     def interested(self, request, *args, **kwargs):
@@ -179,6 +196,7 @@ class CourseBatchViewSet(ReadRights, viewsets.ModelViewSet):
         'reopen': 'course.change_coursebatch',
         'complete_shift': 'course.change_coursebatch',
         'reopen_shift': 'course.change_coursebatch',
+        'dues_owner': 'course.change_coursebatch',
     }
 
     def get_permissions(self):
