@@ -77,8 +77,16 @@ class ReadContactTests(TestCase):
         })
         self.assertEqual(
             (c.orbit_id, c.name, c.phone, c.email, c.address, c.channel),
-            ('abc', 'Sita', '+977 980-000-0001', 's@x.com', 'Lalitpur', 'whatsapp'),
+            ('abc', 'Sita', '9800000001', 's@x.com', 'Lalitpur', 'whatsapp'),  # 977 dropped (requirement 24)
         )
+
+    def test_977_in_front_is_dropped(self):
+        for raw in ('9779851070456', '+9779851070456', '+977 985-1070456', '977 9851070456'):
+            self.assertEqual(read_contact({'phone': raw}).phone, '9851070456', raw)
+        # Not 977 + 10 digits: kept as given.
+        self.assertEqual(read_contact({'phone': '9851070456'}).phone, '9851070456')
+        self.assertEqual(read_contact({'phone': '+91 98510 70456'}).phone, '+91 98510 70456')
+        self.assertEqual(read_contact({'phone': '97798510704'}).phone, '97798510704')
 
     def test_course_comes_from_a_course_answer(self):
         self.assertEqual(read_contact({'leads_fields': {'course_interest': 'Python'}}).course, 'Python')
@@ -386,3 +394,64 @@ class BackfillCommandTests(TestCase):
 
         lead.refresh_from_db()
         self.assertEqual(lead.primary_course_id, keep.id)
+
+
+class Strip977CommandTests(TestCase):
+    """Requirement 24: WhatsApp leads saved before keep working without the 977."""
+
+    def setUp(self):
+        from apps.lead.models import LeadSource
+
+        self.whatsapp = LeadSource.objects.create(name='WhatsApp')
+        self.facebook = LeadSource.objects.create(name='Facebook')
+
+    def run_command(self, *args):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        out = StringIO()
+        call_command('strip_977_from_whatsapp_leads', *args, stdout=out)
+        return out.getvalue()
+
+    def test_fixes_whatsapp_leads_their_students_and_open_follow_ups(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from apps.lead.models import FollowUp, LeadChange
+        from apps.student.models import Student
+
+        lead = Lead.objects.create(
+            full_name='Sita', phone='9779851070456', secondary_phone='+977 9800000002',
+            source=self.whatsapp, custom_data={'orbitchat_channel': 'whatsapp'},
+        )
+        other = Lead.objects.create(full_name='Ram', phone='9779811111111', source=self.facebook)
+        student = Student.objects.create(full_name='Sita', phone='9779851070456', lead=lead)
+        followup = FollowUp.objects.create(lead=lead, scheduled_at=timezone.now() + timedelta(days=1),
+                                           phone='9779800000002')
+
+        out = self.run_command('--dry-run')
+        self.assertIn('Would fix 1 leads.', out)
+        lead.refresh_from_db()
+        self.assertEqual(lead.phone, '9779851070456')
+
+        out = self.run_command()
+        self.assertIn('Fixed 1 leads, 1 students, 1 follow-ups.', out)
+        lead.refresh_from_db()
+        other.refresh_from_db()
+        student.refresh_from_db()
+        followup.refresh_from_db()
+        self.assertEqual((lead.phone, lead.secondary_phone), ('9851070456', '9800000002'))
+        self.assertEqual(student.phone, '9851070456')
+        self.assertEqual(followup.phone, '9800000002')
+        self.assertEqual(other.phone, '9779811111111')  # not a WhatsApp lead
+        self.assertEqual(
+            set(LeadChange.objects.filter(lead=lead, field='edit').values_list('note', 'from_value', 'to_value')),
+            {('Phone', '9779851070456', '9851070456'), ('Second phone', '+977 9800000002', '9800000002')},
+        )
+        self.assertIn('Fixed 0 leads', self.run_command())  # nothing left to do
+
+        self.run_command('--all-sources')
+        other.refresh_from_db()
+        self.assertEqual(other.phone, '9811111111')

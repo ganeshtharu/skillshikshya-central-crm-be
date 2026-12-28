@@ -450,6 +450,19 @@ def lead_timeline(lead, user=None):
                 by=_name(c.changed_by),
             ))
             continue
+        if c.field == LeadChange.Field.NEXT_BATCH:
+            items.append(_item(
+                'lead', f'change-{c.pk}', c.created_at, f'Interested in {c.to_value}',
+                detail=_join(c.note, f'Was: {c.from_value}' if c.from_value else ''),
+                by=_name(c.changed_by),
+            ))
+            continue
+        if c.field == LeadChange.Field.COUNSELLING:
+            items.append(_item(
+                'lead', f'change-{c.pk}', c.created_at, 'Physical counselling',
+                detail=c.note, by=_name(c.changed_by),
+            ))
+            continue
         if c.field == LeadChange.Field.WORKSPACE:
             items.append(_item(
                 'lead', f'change-{c.pk}', c.created_at, f'Moved from {c.from_value} to {c.to_value}',

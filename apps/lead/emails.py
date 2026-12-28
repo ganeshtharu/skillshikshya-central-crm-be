@@ -108,9 +108,9 @@ def batch_rows(enrollment):
     return [
         ('Batch', batch.name),
         ('Class time', f'{shift.name}, {times}' if shift and times else (shift.name if shift else '')),
-        ('Starts on', day(batch.start_date)),
         ('Mode', batch.mode_name),
     ]
+    # No "Starts on" row in any student email: start dates move, and the client asked to drop it.
 
 
 # Left out of the two Teams emails ("You're In!" and the welcome without Teams).
@@ -118,7 +118,7 @@ NOT_IN_TEAMS_EMAILS = ('Class time', 'Starts on')
 
 
 def teams_batch_rows(rows):
-    """batch_rows without the class time and start date, for the Teams emails."""
+    """batch_rows without the class time, for the Teams emails."""
     return [row for row in rows if row[0] not in NOT_IN_TEAMS_EMAILS]
 
 

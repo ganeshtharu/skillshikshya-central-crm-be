@@ -606,6 +606,11 @@ class LeadChange(models.Model):
         # B2B: an expense of the organization, the same way; note is
         # '<title> · <amount>'.
         EXPENSE = 'expense', 'Expense'
+        # Interested in next batch (apps.lead.next_batch): to_value is the batch or
+        # course, note '<start date>'; from_value the batch it replaced.
+        NEXT_BATCH = 'next_batch', 'Interested in next batch'
+        # Physical counselling at the office (apps.lead.counselling): note is the remarks.
+        COUNSELLING = 'counsel', 'Physical counselling'
 
     lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name='changes')
     field = models.CharField(max_length=10, choices=Field.choices)
@@ -1739,6 +1744,13 @@ class FollowUp(models.Model):
     )
     completed_at = models.DateTimeField(null=True, blank=True)
     notes = models.TextField(null=True, blank=True)
+    # Cancelled: why, by whom and when (apps/lead/followup_cancel.py). Cleared if it is reopened.
+    cancel_reason = models.TextField(blank=True, default='')
+    cancelled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='followups_cancelled',
+    )
+    cancelled_at = models.DateTimeField(null=True, blank=True)
     branch = models.ForeignKey(
         'branch.Branch', on_delete=models.SET_NULL,
         null=True, blank=True, related_name='followups',
@@ -1769,9 +1781,17 @@ class FollowUp(models.Model):
         elif self.status != self.Status.COMPLETED:
             # Reopened (or never done): it has no done time.
             self.completed_at = None
+        if self.status == self.Status.CANCELLED:
+            if self.cancelled_at is None:
+                self.cancelled_at = timezone.now()
+        elif self.cancelled_at is not None or self.cancel_reason or self.cancelled_by_id:
+            # Reopened after a cancel: it is not cancelled any more.
+            self.cancelled_at, self.cancel_reason, self.cancelled_by = None, '', None
         update_fields = kwargs.get('update_fields')
         if update_fields is not None and 'status' in update_fields:
-            kwargs['update_fields'] = {*update_fields, 'completed_at'}
+            kwargs['update_fields'] = {
+                *update_fields, 'completed_at', 'cancelled_at', 'cancel_reason', 'cancelled_by',
+            }
         super().save(*args, **kwargs)
         self.lead.sync_followup_dates()
 
@@ -1780,6 +1800,86 @@ class FollowUp(models.Model):
         result = super().delete(*args, **kwargs)
         lead.sync_followup_dates()
         return result
+
+
+class CounsellingSession(models.Model):
+    """A physical (in-person) counselling session at the office, with its remarks
+    (requirement 28). Saving one turns the lead's Visited office on and puts the
+    lead in the Physical counselling list (apps/lead/counselling.py). A lead can
+    have several. What came next (the status and action picked after it) is kept
+    on the session too.
+    """
+
+    objects = ByLead()
+
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name='counselling_sessions')
+    remarks = models.TextField()
+    session_at = models.DateTimeField()
+    counselled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    # Picked in the "What's next?" popup after the remarks.
+    status_after = models.ForeignKey(
+        LeadStatus, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    action_after = models.ForeignKey(
+        LeadAction, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    followup = models.ForeignKey(
+        'lead.FollowUp', on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'lead_counselling_sessions'
+        ordering = ['-session_at', '-id']
+
+    def __str__(self):
+        return f'Physical counselling of lead {self.lead_id} on {self.session_at:%Y-%m-%d}'
+
+
+class NextBatchInterest(models.Model):
+    """A lead interested in a coming batch (Log a call › Interested in next batch, requirement 21).
+
+    Which batch (or, when it isn't made yet, the course) and when it starts. A
+    follow-up is set a week before the start, for the lead's counselor
+    (apps/lead/next_batch.py). One is active per lead; picking another batch
+    replaces it. Joining (becoming a student) or dropping out closes it.
+    """
+
+    objects = ByLead()
+
+    class Status(models.TextChoices):
+        ACTIVE = 'active', 'Interested'
+        JOINED = 'joined', 'Joined'
+        DROPPED = 'dropped', 'Dropped'
+        REPLACED = 'replaced', 'Changed to another batch'
+
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name='next_batch_interests')
+    course_batch = models.ForeignKey(
+        'course.CourseBatch', on_delete=models.SET_NULL, null=True, blank=True, related_name='interested',
+    )
+    course = models.ForeignKey(
+        'course.Course', on_delete=models.SET_NULL, null=True, blank=True, related_name='next_batch_interests',
+    )
+    start_date = models.DateField()
+    # The follow-up made a week before the start.
+    followup = models.ForeignKey(
+        FollowUp, on_delete=models.SET_NULL, null=True, blank=True, related_name='next_batch_interests',
+    )
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.ACTIVE, db_index=True)
+    closed_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'lead_next_batch_interests'
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f'{self.lead_id} interested in {self.course_batch or self.course} from {self.start_date}'
 
 
 class ReminderConfig(models.Model):

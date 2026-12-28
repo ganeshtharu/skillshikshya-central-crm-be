@@ -86,6 +86,50 @@ class LeadTagFilter(django_filters.FilterSet):
         fields = ['name', 'is_active']
 
 
+# "(Blank)" in a filter: leads with nothing in that field (requirement 3).
+BLANK = {'blank', 'none', 'null'}
+
+
+class AnyOfFilter(django_filters.CharFilter):
+    """One value or a comma list ("12,34,blank"): leads matching any of them, like
+    ticking several boxes in an Excel filter. The word "blank" matches leads with
+    the field empty. A single id ("12") works as before.
+
+    ids=True: the values are ids (others are refused with 400); choices: the allowed
+    words otherwise. many=True for a many-to-many field (tags).
+    """
+
+    def __init__(self, *args, ids=True, choices=None, many=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ids, self.choices, self.many = ids, choices, many
+
+    def parse(self, value):
+        from rest_framework.exceptions import ValidationError
+
+        parts = [p.strip() for p in str(value).split(',') if p.strip()]
+        blank = any(p.lower() in BLANK for p in parts)
+        values = [p for p in parts if p.lower() not in BLANK]
+        if self.ids and not all(v.isdigit() for v in values):
+            raise ValidationError({self.field_name: 'Give ids, separated by commas, or "blank".'})
+        if self.choices is not None and not set(values) <= set(self.choices):
+            raise ValidationError({self.field_name: f'Choose from: {", ".join(self.choices)}.'})
+        return values, blank
+
+    def filter(self, qs, value):
+        if value in (None, ''):
+            return qs
+        values, blank = self.parse(value)
+        match = Q()
+        if values:
+            match |= Q(**{f'{self.field_name}__in': values})
+        if blank:
+            match |= Q(**{f'{self.field_name}__isnull': True})
+        if not match:
+            return qs
+        qs = qs.filter(match)
+        return qs.distinct() if self.many else qs
+
+
 def has_enrollment_in(status):
     """Condition for leads with an enrollment in `status`."""
     return Exists(Enrollment.objects.filter(lead=OuterRef('pk'), status=status))
@@ -108,10 +152,23 @@ class LeadFilter(django_filters.FilterSet):
     created_date = django_filters.DateFilter(method='filter_created_date')
     from_date = django_filters.DateFilter(method='filter_from_date')
     to_date = django_filters.DateFilter(method='filter_to_date')
-    # Leads with at least one enrollment in this status: ?enrollment_status=pending.
-    enrollment_status = django_filters.ChoiceFilter(
-        choices=Enrollment.Status.choices, method='filter_enrollment_status',
+    # Leads with at least one enrollment in this status: ?enrollment_status=pending,
+    # or any of several: ?enrollment_status=pending,confirmed.
+    enrollment_status = AnyOfFilter(
+        ids=False, choices=Enrollment.Status.values, method='filter_enrollment_status',
     )
+    # Several values at once, "blank" for none (requirement 3): ?primary_course=12,34,blank.
+    # One value works as before; the __in / __isnull filters below stay too.
+    primary_course = AnyOfFilter()
+    assigned_counselor = AnyOfFilter()
+    status = AnyOfFilter()
+    priority = AnyOfFilter()
+    source = AnyOfFilter()
+    campaign = AnyOfFilter()
+    province = AnyOfFilter()
+    city = AnyOfFilter()
+    sector = AnyOfFilter()
+    tags = AnyOfFilter(many=True)
     # The lead tabs. A lead starts in New (nobody has answered yet), moves to
     # Responded once someone answers (Lead.responded_at), and leaves both
     # once enrolled: a student shows on Students, not here. A lead marked
@@ -124,7 +181,8 @@ class LeadFilter(django_filters.FilterSet):
     # An action's tab on the Leads page (Settings › Actions).
     action = django_filters.NumberFilter(method='filter_action')
     # Where the lead came from: walk_in, counseling, social, website or other (apps/lead/origin.py).
-    origin = django_filters.ChoiceFilter(choices=ORIGIN_CHOICES, method='filter_origin')
+    # Several: ?origin=walk_in,social.
+    origin = AnyOfFilter(ids=False, choices=[c for c, _ in ORIGIN_CHOICES], method='filter_origin')
     # Ledger (apps/lead/ledger.py): from the old sheet and not answered yet.
     # The sheet_ filters match any of the lead's sheet rows.
     ledger = django_filters.BooleanFilter(method='filter_ledger')
@@ -134,9 +192,26 @@ class LeadFilter(django_filters.FilterSet):
     sheet_course = django_filters.CharFilter(method='filter_sheet_value')
     ledger_year = django_filters.NumberFilter(field_name='ledger_at', lookup_expr='year')
     # Normal, JRP or OTJ (?join_type=otj), and OTJ leads of one partner or OTJ batch.
-    join_type = django_filters.ChoiceFilter(choices=JoinType.choices)
+    join_type = AnyOfFilter(ids=False, choices=JoinType.values)
     otj_partner = django_filters.NumberFilter(field_name='otj_memberships__otj_batch__partner', distinct=True)
     otj_batch = django_filters.NumberFilter(field_name='otj_memberships__otj_batch', distinct=True)
+    # Interested in next batch (requirement 21): leads waiting for this batch, or for a
+    # batch starting in a date range (their active interest).
+    interested_batch = django_filters.NumberFilter(method='filter_interested')
+    interested_start_from = django_filters.DateFilter(method='filter_interested')
+    interested_start_to = django_filters.DateFilter(method='filter_interested')
+
+    def filter_interested(self, queryset, name, value):
+        from apps.lead.models import NextBatchInterest
+
+        field = {
+            'interested_batch': 'course_batch_id', 'interested_start_from': 'start_date__gte',
+            'interested_start_to': 'start_date__lte',
+        }[name]
+        active = NextBatchInterest._base_manager.filter(
+            lead=OuterRef('pk'), status=NextBatchInterest.Status.ACTIVE, **{field: value},
+        )
+        return queryset.filter(Exists(active))
 
     def filter_ledger(self, queryset, name, value):
         from apps.lead.ledger import ON_LEDGER
@@ -157,7 +232,8 @@ class LeadFilter(django_filters.FilterSet):
         return queryset.filter(Exists(rows))
 
     def filter_origin(self, queryset, name, value):
-        return queryset.alias(origin_code=origin_case()).filter(origin_code=value)
+        codes, _ = self.filters['origin'].parse(value)
+        return queryset.alias(origin_code=origin_case()).filter(origin_code__in=codes)
 
     def filter_created_date(self, queryset, name, value):
         start, end = business_day.bounds(value)
@@ -192,7 +268,8 @@ class LeadFilter(django_filters.FilterSet):
         return queryset.filter(dead_at__isnull=True)
 
     def filter_enrollment_status(self, queryset, name, value):
-        return queryset.filter(has_enrollment_in(value))
+        statuses, _ = self.filters['enrollment_status'].parse(value)
+        return queryset.filter(Exists(Enrollment.objects.filter(lead=OuterRef('pk'), status__in=statuses)))
 
     class Meta:
         model = Lead

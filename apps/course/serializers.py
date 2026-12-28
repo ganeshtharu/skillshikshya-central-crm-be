@@ -308,9 +308,21 @@ class AddCostSerializer(serializers.Serializer):
         return attrs
 
 
+# Certificates given when a batch or shift is marked complete (requirement 14):
+# true "Save and send" emails them, false "Save only" just saves them, left out
+# (null) follows the workspace's automatic Certificate email switch.
+SEND_HELP = 'true: Save and send; false: Save only; null: the automatic email switch.'
+
+
 class CloseSerializer(serializers.Serializer):
     reason = serializers.CharField()
     close_anyway = serializers.BooleanField(required=False, default=False)
+    send = serializers.BooleanField(required=False, allow_null=True, default=None, help_text=SEND_HELP)
+
+
+class CompleteShiftSerializer(serializers.Serializer):
+    reason = serializers.CharField()
+    send = serializers.BooleanField(required=False, allow_null=True, default=None, help_text=SEND_HELP)
 
 
 class BatchClosingSerializer(serializers.ModelSerializer):

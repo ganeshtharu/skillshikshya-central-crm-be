@@ -19,6 +19,7 @@ from apps.lead.views import (
     GlobalCallViewSet,
 )
 
+from apps.lead.counselling_views import CounsellingSessionViewSet, PhysicalCounsellingViewSet
 from apps.lead.export_views import LeadExportViewSet
 from apps.lead.b2b_views import (
     ExpenseViewSet, MentorCostViewSet, MentorViewSet, MoneySummaryView, TrainingPaymentViewSet, TrainingViewSet,
@@ -53,6 +54,7 @@ router.register(r'visits', VisitViewSet)
 router.register(r'trainings', TrainingViewSet)
 router.register(r'mentor-costs', MentorCostViewSet)
 router.register(r'expenses', ExpenseViewSet)
+router.register(r'physical-counselling', PhysicalCounsellingViewSet, basename='physical-counselling')
 
 lead_router = DefaultRouter()
 lead_router.register(r'calls', LeadCallViewSet, basename='lead-call')
@@ -63,6 +65,7 @@ lead_router.register(r'voice-notes', VoiceNoteViewSet, basename='lead-voice-note
 lead_router.register(r'course-interests', LeadCourseInterestViewSet, basename='lead-course-interest')
 lead_router.register(r'enrollments', EnrollmentViewSet, basename='lead-enrollment')
 lead_router.register(r'contacts', LeadContactViewSet, basename='lead-contact')
+lead_router.register(r'physical-counselling', CounsellingSessionViewSet, basename='lead-counselling')
 
 training_router = DefaultRouter()
 training_router.register(r'payments', TrainingPaymentViewSet, basename='training-payment')

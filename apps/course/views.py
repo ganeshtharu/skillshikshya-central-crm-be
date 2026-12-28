@@ -91,6 +91,7 @@ class CourseBatchViewSet(ReadRights, viewsets.ModelViewSet):
     read_perm = 'course.view_coursebatch'
     read_perms = {
         'money': 'course.view_batchcost',
+        'interested': 'lead.view_lead',
     }
     queryset = CourseBatch.objects.all()
     serializer_class = CourseBatchSerializer
@@ -129,6 +130,38 @@ class CourseBatchViewSet(ReadRights, viewsets.ModelViewSet):
         from apps.course.delete_batch import delete_batch
 
         delete_batch(instance, user=self.request.user)
+
+    @action(detail=True, methods=['get'])
+    def interested(self, request, *args, **kwargs):
+        """Leads waiting for this batch (Interested in next batch, requirement 21), soonest
+        call first: the lead, counselor, start date and the follow-up set a week before."""
+        from apps.lead.models import NextBatchInterest
+
+        batch = self.get_object()
+        rows = NextBatchInterest._base_manager.filter(
+            course_batch=batch, status=NextBatchInterest.Status.ACTIVE,
+            lead__is_deleted=False,
+        ).select_related('lead', 'lead__assigned_counselor', 'lead__status', 'followup', 'created_by').order_by(
+            'followup__scheduled_at', 'id',
+        )
+        return Response({
+            'batch': batch.pk, 'count': len(rows),
+            'results': [
+                {
+                    'id': r.id, 'lead': r.lead_id, 'lead_name': r.lead.display_name, 'phone': r.lead.phone,
+                    'counselor': r.lead.assigned_counselor_id,
+                    'counselor_name': r.lead.assigned_counselor.name if r.lead.assigned_counselor_id else None,
+                    'status_name': r.lead.status.name if r.lead.status_id else None,
+                    'start_date': r.start_date.isoformat(),
+                    'followup': r.followup_id,
+                    'followup_at': r.followup.scheduled_at.isoformat() if r.followup_id else None,
+                    'followup_status': r.followup.status if r.followup_id else None,
+                    'added_by_name': r.created_by.name if r.created_by_id else None,
+                    'added_at': r.created_at.isoformat(),
+                }
+                for r in rows
+            ],
+        })
 
     @action(detail=True, methods=['get'], url_path='delete-check')
     def delete_check(self, request, *args, **kwargs):
@@ -209,7 +242,17 @@ class CourseBatchViewSet(ReadRights, viewsets.ModelViewSet):
             return Response(
                 {'detail': str(blocked.detail), 'checklist': self._checklist(blocked.check)}, status=400,
             )
-        return self._money_reply(batch)
+        reply = self._money_reply(batch)
+        reply.data['certificates'] = self._given(batch.certificates_given, body.validated_data['send'])
+        return reply
+
+    @staticmethod
+    def _given(made, send):
+        """How many certificates marking it complete gave, and whether they were emailed."""
+        from apps.course.certificates import auto_email_on
+
+        emailed = send if send is not None else auto_email_on()
+        return {'issued': len(made), 'sent': bool(emailed) and bool(made), 'send': send}
 
     @action(detail=True, methods=['get'], url_path='close-check')
     def close_check(self, request, *args, **kwargs):
@@ -230,9 +273,17 @@ class CourseBatchViewSet(ReadRights, viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path=r'shifts/(?P<shift_pk>\d+)/complete')
     def complete_shift(self, request, shift_pk=None, *args, **kwargs):
         """Mark a shift complete, with a reason: its students still studying are
-        completed and each gets a certificate by email."""
-        shift = services.complete_shift(self._shift(shift_pk), reason=self._reason(request), user=request.user)
-        return self._batch_reply(shift.course_batch_id)
+        completed and each gets a certificate. Body: {"reason", "send"}: send true
+        emails the certificates ("Save and send"), false only saves them
+        ("Save only"), left out follows the automatic Certificate email switch."""
+        from apps.course.serializers import CompleteShiftSerializer
+
+        body = CompleteShiftSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        shift = services.complete_shift(self._shift(shift_pk), user=request.user, **body.validated_data)
+        reply = self._batch_reply(shift.course_batch_id)
+        reply.data['certificates'] = self._given(shift.certificates_given, body.validated_data['send'])
+        return reply
 
     @action(detail=True, methods=['post'], url_path=r'shifts/(?P<shift_pk>\d+)/reopen')
     def reopen_shift(self, request, shift_pk=None, *args, **kwargs):

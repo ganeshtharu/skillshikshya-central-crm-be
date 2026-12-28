@@ -780,6 +780,35 @@ class ReasonSerializer(serializers.Serializer):
     reason = serializers.CharField()
 
 
+class NextBatchSerializer(serializers.Serializer):
+    """Interested in next batch (requirement 21): the batch, or (batch not made yet) the
+    start date and optionally the course. A batch with a start date uses its own date."""
+
+    course_batch = serializers.PrimaryKeyRelatedField(
+        queryset=CourseBatch.objects.exclude(status=CourseBatch.Status.CLOSED), required=False, allow_null=True,
+    )
+    start_date = serializers.DateField(required=False, allow_null=True)
+    course = serializers.PrimaryKeyRelatedField(queryset=Course.objects.all(), required=False, allow_null=True)
+
+    def validate(self, attrs):
+        from apps.lead.followup_time import NEPAL
+
+        batch = attrs.get('course_batch')
+        start = batch.start_date if batch and batch.start_date else attrs.get('start_date')
+        if start is None:
+            raise ValidationError({'start_date': 'Give the date the batch starts.'})
+        if start < timezone.now().astimezone(NEPAL).date():
+            raise ValidationError({'start_date': 'That batch has already started. Pick a coming one.'})
+        attrs['start_date'] = start
+        return attrs
+
+
+def _check_next_batch(attrs, action, next_=None):
+    """next_batch goes only with the Interested in next batch action (or next=next_batch)."""
+    if attrs.get('next_batch') and next_ != 'next_batch' and (action is None or action.kind != LeadAction.Kind.NEXT_BATCH):
+        raise ValidationError({'next_batch': 'Pick "Interested in next batch" to save a batch.'})
+
+
 class CompleteFollowUpSerializer(serializers.Serializer):
     """Body of Complete on a follow-up: what happened, and what comes next (apps/lead/followup_complete.py)."""
 
@@ -801,8 +830,11 @@ class CompleteFollowUpSerializer(serializers.Serializer):
     action = serializers.PrimaryKeyRelatedField(
         queryset=LeadAction.objects.all(), required=False, allow_null=True, default=None,
     )
+    # next=next_batch or a next-batch action: which batch and when it starts (requirement 21).
+    next_batch = NextBatchSerializer(required=False, allow_null=True, default=None)
 
     def validate(self, attrs):
+        _check_next_batch(attrs, attrs.get('action'), attrs['next'])
         if attrs['next'] == 'follow_up' and not attrs.get('scheduled_at'):
             raise ValidationError({'scheduled_at': 'Pick when the next follow-up is.'})
         action = attrs.get('action')
@@ -955,10 +987,17 @@ class LeadListSerializer(serializers.ModelSerializer):
     last_activity_at = serializers.SerializerMethodField()
     last_activity_type = serializers.SerializerMethodField()
     last_activity_detail = serializers.SerializerMethodField()
+    # Interested in next batch (requirement 21): the batch, start date and its follow-up, or null.
+    next_batch = serializers.SerializerMethodField()
 
     class Meta:
         model = Lead
         exclude = ['branch']
+
+    def get_next_batch(self, obj):
+        from apps.lead import next_batch
+
+        return next_batch.as_json(next_batch.active_for(obj))
 
     def get_otj(self, obj):
         """OTJ leads: the partner and OTJ batch(es) they belong to, newest first. Uses the prefetch."""
@@ -1148,6 +1187,13 @@ class LeadSerializer(serializers.ModelSerializer):
     enrollment_summary = serializers.SerializerMethodField()
     join_type_display = serializers.CharField(source='get_join_type_display', read_only=True)
     otj = serializers.SerializerMethodField()
+    # Interested in next batch (requirement 21): the batch, start date and its follow-up, or null.
+    next_batch = serializers.SerializerMethodField()
+
+    def get_next_batch(self, obj):
+        from apps.lead import next_batch
+
+        return next_batch.as_json(next_batch.active_for(obj)) if obj.pk else None
 
     class Meta:
         model = Lead
@@ -1272,6 +1318,13 @@ class LeadCallSerializer(serializers.ModelSerializer):
         queryset=LeadAction.objects.all(), required=False, allow_null=True,
     )
     action_name = serializers.CharField(source='action.name', read_only=True, default=None)
+    # Next action "Switch course" (requirement 27): the lead's main course becomes this one
+    # when the call is logged. The earlier enquiry stays in the lead's enquiries and history.
+    switch_course = serializers.PrimaryKeyRelatedField(
+        queryset=Course.objects.all(), write_only=True, required=False, allow_null=True,
+    )
+    # With the Interested in next batch action: {course_batch | start_date [, course]}.
+    next_batch = NextBatchSerializer(write_only=True, required=False, allow_null=True)
 
     def get_recording(self, obj):
         return call_recording(obj)
@@ -1312,11 +1365,14 @@ class LeadCallSerializer(serializers.ModelSerializer):
         when = attrs.get('next_followup_at', getattr(self.instance, 'next_followup_at', None))
         if action is not None and action.kind == LeadAction.Kind.NOT_INTERESTED and when:
             raise serializers.ValidationError({'action': f'A lead marked {action.name} gets no follow-up.'})
+        _check_next_batch(attrs, action)
         return attrs
 
     def create(self, validated_data):
         validated_data.pop('duration_input', None)
         validated_data.pop('status', None)
+        validated_data.pop('switch_course', None)
+        validated_data.pop('next_batch', None)
         return super().create(validated_data)
 
     def update(self, instance, validated_data):
@@ -1326,6 +1382,8 @@ class LeadCallSerializer(serializers.ModelSerializer):
         validated_data.pop('duration_input', None)
         validated_data.pop('caller', None)
         validated_data.pop('status', None)
+        validated_data.pop('switch_course', None)  # only when the call is logged
+        validated_data.pop('next_batch', None)
         return super().update(instance, validated_data)
 
 
@@ -1386,6 +1444,7 @@ class LeadActivitySerializer(serializers.ModelSerializer):
 
 class FollowUpSerializer(serializers.ModelSerializer):
     assigned_to_name = serializers.CharField(source='assigned_to.name', read_only=True)
+    cancelled_by_name = serializers.CharField(source='cancelled_by.name', read_only=True, default=None)
     created_by_name = serializers.CharField(source='created_by.name', read_only=True)
     updated_by_name = serializers.CharField(source='updated_by.name', read_only=True)
     enrollment_course_name = serializers.CharField(
@@ -1399,6 +1458,8 @@ class FollowUpSerializer(serializers.ModelSerializer):
         read_only_fields = [
             'lead', 'enrollment', 'created_by', 'updated_by', 'created_at', 'updated_at',
             'reminder_sent', 'missed_count', 'missed_since',
+            # Set by POST .../cancel/ (apps/lead/followup_cancel.py).
+            'cancel_reason', 'cancelled_by', 'cancelled_at',
         ]
 
 
@@ -1496,6 +1557,7 @@ class GlobalFollowUpSerializer(serializers.ModelSerializer):
     lead_status = serializers.IntegerField(source='lead.status_id', read_only=True, default=None)
     lead_course = serializers.IntegerField(source='lead.primary_course_id', read_only=True, default=None)
     due = serializers.SerializerMethodField()
+    cancelled_by_name = serializers.CharField(source='cancelled_by.name', read_only=True, default=None)
 
     class Meta:
         model = FollowUp
@@ -1508,6 +1570,8 @@ class GlobalFollowUpSerializer(serializers.ModelSerializer):
             'enrollment', 'enrollment_course_name',
             # Missed and moved on (apps/lead/missed.py): how many times, and the day it was first due.
             'missed_count', 'missed_since',
+            # Cancelled: why, by whom, when (apps/lead/followup_cancel.py).
+            'cancel_reason', 'cancelled_by', 'cancelled_by_name', 'cancelled_at',
         ]
         read_only_fields = fields
 

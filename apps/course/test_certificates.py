@@ -34,6 +34,61 @@ class CertificateTests(FlowBase):
             self._batch_url(self.batch, f'shifts/{shift.id}/{action}/'), {'reason': reason}, format='json',
         )
 
+    # Requirement 14: "Save only" and "Save and send" when marking complete.
+    def _certificate_emails(self):
+        return EmailLog.objects.filter(kind=EmailLog.Kind.CERTIFICATE).count()
+
+    def test_complete_shift_save_only_gives_without_email(self):
+        student = self._student_in(self.m)
+        response = self.client.post(
+            self._batch_url(self.batch, f'shifts/{self.m.id}/complete/'),
+            {'reason': 'Course over', 'send': False}, format='json',
+        )
+        self._ok(response)
+        self.assertEqual(response.data['certificates'], {'issued': 1, 'sent': False, 'send': False})
+        self.assertTrue(Certificate.objects.filter(enrollment=student).exists())
+        self.assertEqual(self._certificate_emails(), 0)
+
+    def test_complete_shift_save_and_send_emails(self):
+        self._student_in(self.m)
+        response = self.client.post(
+            self._batch_url(self.batch, f'shifts/{self.m.id}/complete/'),
+            {'reason': 'Course over', 'send': True}, format='json',
+        )
+        self._ok(response)
+        self.assertEqual(response.data['certificates'], {'issued': 1, 'sent': True, 'send': True})
+        self.assertEqual(self._certificate_emails(), 1)
+
+    def test_complete_shift_without_send_follows_the_switch(self):
+        self._student_in(self.m)
+        response = self._shift_action(self.m, 'complete')
+        self._ok(response)
+        self.assertEqual(response.data['certificates'], {'issued': 1, 'sent': True, 'send': None})
+        self.assertEqual(self._certificate_emails(), 1)
+
+    def test_close_batch_save_only_and_save_and_send(self):
+        student = self._student_in(self.m)
+        response = self.client.post(
+            self._batch_url(self.batch, 'close/'),
+            {'reason': 'Course over', 'close_anyway': True, 'send': False}, format='json',
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['certificates'], {'issued': 1, 'sent': False, 'send': False})
+        self.assertTrue(Certificate.objects.filter(enrollment=student).exists())
+        self.assertEqual(self._certificate_emails(), 0)
+
+        other = self._batch('Python 15', seats=5)
+        self._ok(self.client.patch(self._batch_url(other), {'shift_ids': [self.morning.id]}, format='json'))
+        enrollment = self._enroll(other)
+        self._ok(self._confirm(enrollment))
+        response = self.client.post(
+            self._batch_url(other, 'close/'),
+            {'reason': 'Course over', 'close_anyway': True, 'send': True}, format='json',
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['certificates'], {'issued': 1, 'sent': True, 'send': True})
+        self.assertEqual(self._certificate_emails(), 1)
+
     def test_certificate_text_is_escaped_with_bold(self):
         self.assertEqual(
             certificates.about_html('With **120 hours** of <b>training</b>.'),

@@ -24,6 +24,9 @@ def mark_dead(lead, *, reason, user):
     lead.save(update_fields=[
         'dead_at', 'dead_reason', 'dead_by', 'parked_as', 'parked_at', 'parked_by', 'lead_score',
     ])
+    from apps.lead import next_batch
+
+    next_batch.dropped(lead, user=user, reason='Moved to Dead leads.')
     FollowUp.objects.filter(lead=lead, status=FollowUp.Status.PENDING).update(
         status=FollowUp.Status.CANCELLED, updated_by=user, updated_at=timezone.now(),
     )

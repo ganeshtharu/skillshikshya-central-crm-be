@@ -102,6 +102,14 @@ def _create(enrollment, course_batch, *, batch_shift, completed_on, user, early_
     raise IntegrityError('Could not give the certificate a number.')
 
 
+def auto_email_on():
+    """Whether the automatic Certificate email is on in the current workspace."""
+    from apps.global_config.models import EmailLog
+    from apps.lead import auto_emails
+
+    return auto_emails.is_on(EmailLog.Kind.CERTIFICATE)
+
+
 def issue(enrollment_ids, course_batch, *, user, completed_on=None, email=None, early_reason=''):
     """Give a certificate to each enrollment that has no live one for the batch.
 

@@ -42,7 +42,7 @@ class Completed:
 
 
 def complete(followup, *, user, next=DONE, notes='', status=None, scheduled_at=None,
-             reminder_at=None, purpose=None, dead_reason='', talk_seconds=0, action=None):
+             reminder_at=None, purpose=None, dead_reason='', talk_seconds=0, action=None, next_batch=None):
     if followup.status not in OPEN:
         raise ActionRefused('This follow-up is already closed.')
     lead = Lead.objects.get(pk=followup.lead_id)
@@ -91,6 +91,13 @@ def complete(followup, *, user, next=DONE, notes='', status=None, scheduled_at=N
         dead.mark_dead(lead, reason=dead_reason.strip(), user=user)
     elif next in PARK and lead.parked_as != next and not lead.is_converted:
         parked.park(lead, as_=next, user=user)
+
+    if next_batch:
+        # Which batch and when it starts: a follow-up a week before (apps/lead/next_batch.py).
+        from apps.lead import next_batch as interests
+
+        lead.refresh_from_db()
+        interests.record(lead, user=user, **next_batch)
 
     lead.refresh_from_db()
     return Completed(followup=followup, next_followup=created, lead=lead)

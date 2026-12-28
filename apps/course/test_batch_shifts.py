@@ -101,3 +101,4 @@ class BatchShiftTests(FlowBase):
 
         student = self._student_in(self.e)
         self.assertEqual(dict(batch_rows(student))['Class time'], 'Evening, 5:00 PM – 7:00 PM')
+        self.assertNotIn('Starts on', dict(batch_rows(student)))  # item 16: no start date in student emails

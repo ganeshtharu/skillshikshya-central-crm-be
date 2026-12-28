@@ -836,12 +836,14 @@ def _batch_row(batch, figures, closing):
         'coursebatch_id': batch.coursebatch_id,
         'batch_number': batch.batch_number,
         'name': batch.name,
+        'course': batch.course_id,
         'course_name': batch.course.name,
         'status': batch.status,
         'status_display': batch.get_status_display(),
         'start_date': batch.start_date.isoformat() if batch.start_date else None,
         'end_date': batch.end_date.isoformat() if batch.end_date else None,
         **figures_json(figures),
+        'margin': _margin(figures),
         'closed_at': closing.created_at.isoformat() if closing else None,
         'at_close': figures_json(close_figures(closing)) if closing else None,
     }
@@ -881,8 +883,40 @@ def batch_profit_report(request):
     closings = _last_closings(batches)
     return {
         'summary': {'batches': len(batches), **figures_json(total)},
+        'courses': _by_course(batches, figures),
         'results': [_batch_row(b, figures[b.pk], closings.get(b.pk)) for b in batches],
     }
+
+
+def _margin(figures):
+    """Profit as a share of the money collected, in percent (one decimal), or None."""
+    if not figures['collected']:
+        return None
+    return str(round(figures['profit'] * 100 / figures['collected'], 1))
+
+
+def _by_course(batches, figures):
+    """The batches' figures added up per course, for the course cards of the Batch profit
+    page (requirement 10: the same look as the Batches page). Courses in name order."""
+    courses = {}
+    for batch in batches:
+        row = courses.setdefault(batch.course_id, {
+            'course': batch.course_id, 'course_name': batch.course.name, 'batches': 0,
+            'by_status': {value: 0 for value in CourseBatch.Status.values}, 'figures': empty_figures(),
+        })
+        row['batches'] += 1
+        row['by_status'][batch.status] += 1
+        f = figures[batch.pk]
+        row['figures']['students'] += f['students']
+        for name in MONEY_FIELDS:
+            row['figures'][name] += f[name]
+    return [
+        {
+            'course': row['course'], 'course_name': row['course_name'], 'batches': row['batches'],
+            'by_status': row['by_status'], **figures_json(row['figures']), 'margin': _margin(row['figures']),
+        }
+        for row in sorted(courses.values(), key=lambda r: r['course_name'].lower())
+    ]
 
 
 def _last_closings(batches):

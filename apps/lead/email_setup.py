@@ -37,7 +37,7 @@ def sample_email(kind, *, words=None, look=None, password=SAMPLE_PASSWORD):
     person = {'name': values.get('name', 'Sita Sharma'), 'course': values.get('course', '')}
     batch_rows = [
         ('Batch', values.get('batch', '')), ('Class time', 'Morning, 7:00 AM – 9:00 AM'),
-        ('Starts on', values.get('starts_on', '')), ('Mode', 'Physical'),
+        ('Mode', 'Physical'),
     ]
     contact = [
         ('Email Address', values.get('email', '')), ('Phone', values.get('phone', '')),
