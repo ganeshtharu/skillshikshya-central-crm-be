@@ -129,6 +129,16 @@ jobs:
           LEAD_INTAKE_TOKEN: ${{ secrets.LEAD_INTAKE_TOKEN }}
           FORM_INTAKE_TOKEN: ${{ secrets.FORM_INTAKE_TOKEN }}
           GUNICORN_WORKERS: ${{ secrets.GUNICORN_WORKERS }}
+          # SMS (Easy Service) and WhatsApp (Branding Beam). Optional: a channel with no keys stays off.
+          EASY_SERVICE_SMS_ENDPOINT: ${{ secrets.EASY_SERVICE_SMS_ENDPOINT }}
+          EASY_SERVICE_SMS_X_API_KEY: ${{ secrets.EASY_SERVICE_SMS_X_API_KEY }}
+          NT_SENDER_ID: ${{ secrets.NT_SENDER_ID }}
+          NCELL_SENDER_ID: ${{ secrets.NCELL_SENDER_ID }}
+          BRANDING_BEAM_ENDPOINT: ${{ secrets.BRANDING_BEAM_ENDPOINT }}
+          BRANDING_BEAM_X_API_KEY: ${{ secrets.BRANDING_BEAM_X_API_KEY }}
+          BRANDING_BEAM_DELAY_MS: ${{ secrets.BRANDING_BEAM_DELAY_MS }}
+          # Delivery reports webhook (/api/message-reports/<channel>/?token=…). Optional.
+          MESSAGE_WEBHOOK_TOKEN: ${{ secrets.MESSAGE_WEBHOOK_TOKEN }}
         run: |
           is_set() { [ -n "$1" ] && [ "$1" != "CHANGE_ME" ]; }
 
@@ -137,7 +147,9 @@ jobs:
             EMAIL_HOST EMAIL_PORT EMAIL_USE_TLS EMAIL_HOST_USER EMAIL_HOST_PASSWORD DEFAULT_FROM_EMAIL
             R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_ACCOUNT_ID R2_BUCKET_NAME PUBLIC_DEVELOPMENT_URL
             PUBLIC_COURSE_API_URL LEAD_INTAKE_TOKEN FORM_INTAKE_TOKEN
-            GUNICORN_WORKERS"
+            GUNICORN_WORKERS
+            EASY_SERVICE_SMS_ENDPOINT EASY_SERVICE_SMS_X_API_KEY NT_SENDER_ID NCELL_SENDER_ID
+            BRANDING_BEAM_ENDPOINT BRANDING_BEAM_X_API_KEY BRANDING_BEAM_DELAY_MS MESSAGE_WEBHOOK_TOKEN"
 
           missing=""
           for name in $required; do is_set "${!name}" || missing="$missing $name"; done
