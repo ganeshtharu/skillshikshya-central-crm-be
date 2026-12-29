@@ -8,7 +8,7 @@ from django.utils import timezone
 
 from apps.course import certificates
 from apps.course.closing import nepal_today
-from apps.course.models import Certificate
+from apps.course.models import Certificate, CourseBatch
 from apps.course.test_flow_batches import FlowBase
 from apps.global_config.models import CertificateSettings, EmailLog
 
@@ -183,6 +183,8 @@ class CertificateIssueTests(FlowBase):
 
     def test_chat_cards_for_send_resend_and_cancel(self):
         self.save_webhook()
+        # A batch that has ended: no "Save for future" warning (see test_certificate_templates).
+        CourseBatch.objects.filter(pk=self.batch.pk).update(end_date=nepal_today() - timedelta(days=1))
         response, titles = self.cards(lambda: self.give())
         cert = self._ok(response, 201)['given'][0]
         self.assertEqual(titles, ['Certificate issued and emailed'])

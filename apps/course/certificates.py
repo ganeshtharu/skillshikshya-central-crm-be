@@ -20,7 +20,7 @@ from django.utils import timezone
 from django.utils.html import escape
 from django.utils.safestring import mark_safe
 
-from apps.course.models import Certificate
+from apps.course.models import CHAT_SEND, CHAT_TRIGGERS, Certificate, CourseBatch, all_chat_triggers
 
 NUMBER_TRIES = 5
 
@@ -80,7 +80,8 @@ def _student_name(enrollment):
     return enrollment.student.full_name if enrollment.student_id else enrollment.lead.full_name
 
 
-def _create(enrollment, course_batch, *, batch_shift, completed_on, user, early_reason=''):
+def _create(enrollment, course_batch, *, batch_shift, completed_on, user, early_reason='', template=None,
+            chat_triggers=None):
     for _ in range(NUMBER_TRIES):
         try:
             with transaction.atomic():
@@ -96,6 +97,8 @@ def _create(enrollment, course_batch, *, batch_shift, completed_on, user, early_
                     completed_on=completed_on,
                     issued_by=user,
                     early_reason=early_reason,
+                    template=template,
+                    chat_triggers=all_chat_triggers() if chat_triggers is None else list(chat_triggers),
                 )
         except IntegrityError:
             continue  # someone took the number at the same moment: count again
@@ -110,16 +113,20 @@ def auto_email_on():
     return auto_emails.is_on(EmailLog.Kind.CERTIFICATE)
 
 
-def issue(enrollment_ids, course_batch, *, user, completed_on=None, email=None, early_reason=''):
+def issue(enrollment_ids, course_batch, *, user, completed_on=None, email=None, early_reason='', template=None,
+          chat_triggers=None, before_batch_end=False):
     """Give a certificate to each enrollment that has no live one for the batch.
 
     completed_on is the date on the certificate (today when not given; a later
     day is issuing early, with early_reason, and warns the Chat space). email:
     True emails it after commit ("Save and send"), False only saves it ("Save
-    only"), None follows the automatic certificate email switch. Each one is
-    posted to the Chat space. Returns the new certificates.
+    only"), None follows the automatic certificate email switch. template: the
+    design (else the course's or the default one, see certificate_templates.pick).
+    chat_triggers: the Google Chat notices it posts (None: all of them).
+    before_batch_end: given while the batch is still running ("Save for
+    future"). Returns the new certificates.
     """
-    from apps.course import certificate_chat
+    from apps.course import certificate_chat, certificate_templates
 
     from apps.lead.models import Enrollment
 
@@ -129,17 +136,21 @@ def issue(enrollment_ids, course_batch, *, user, completed_on=None, email=None, 
         ).values_list('enrollment_id', flat=True)
     )
     day = completed_on or nepal_today()
+    template = certificate_templates.pick(course_batch, template)
     made = []
     rows = Enrollment.objects.filter(pk__in=[i for i in enrollment_ids if i not in have]).select_related(
         'lead', 'student', 'shift',
     ).order_by('id')
     for e in rows:
         shift = e.shift if e.shift_id and e.shift.course_batch_id == course_batch.pk else None
-        cert = _create(e, course_batch, batch_shift=shift, completed_on=day, user=user, early_reason=early_reason)
+        cert = _create(
+            e, course_batch, batch_shift=shift, completed_on=day, user=user, early_reason=early_reason,
+            template=template, chat_triggers=chat_triggers,
+        )
         made.append(cert)
         if email is not False:
             send(cert, user=user, again=bool(email))
-        certificate_chat.notify_given(cert)
+        certificate_chat.notify_given(cert, before_batch_end=before_batch_end)
     return made
 
 
@@ -147,9 +158,52 @@ class Refused(Exception):
     """A certificate can't be given or cancelled; the message says why."""
 
 
-def give(enrollment_ids, course_batch, *, user, completed_on=None, email=True, early_reason=''):
+def can_choose_chat(user):
+    """Admins, and users with course.choose_chat_notices, choose the Google Chat notices."""
+    return bool(user and user.is_authenticated and (user.is_staff or user.has_perm('course.choose_chat_notices')))
+
+
+def chat_choice(user, triggers):
+    """The Google Chat notices asked for, in a fixed order. None (not asked)
+    keeps them all on; choosing needs can_choose_chat."""
+    if triggers is None:
+        return None
+    if not can_choose_chat(user):
+        raise Refused("You can't choose the Google Chat notices of certificates.")
+    asked = set(triggers)
+    return [t for t in CHAT_TRIGGERS if t in asked]
+
+
+def template_choice(course_batch, template_id):
+    """The template asked for by id: active and of the course's workspace. None when not asked."""
+    from apps.course.models import CertificateTemplate
+
+    if template_id is None:
+        return None
+    template = CertificateTemplate._base_manager.filter(
+        pk=template_id, workspace_id=course_batch.course.workspace_id,
+    ).first()
+    if template is None:
+        raise Refused('That certificate template was not found.')
+    if not template.is_active:
+        raise Refused(f'The certificate template "{template.name}" is turned off.')
+    return template
+
+
+def batch_running(course_batch, today=None):
+    """The batch hasn't finished: not closed, and its end date (when set) is after today."""
+    if course_batch.status == CourseBatch.Status.CLOSED:
+        return False
+    end = course_batch.end_date
+    return end is None or end > (today or nepal_today())
+
+
+def give(enrollment_ids, course_batch, *, user, completed_on=None, email=True, early_reason='', template=None,
+         chat_triggers=None):
     """Give certificates by hand to students sitting in the batch: saved only,
-    or saved and emailed (email=True).
+    or saved and emailed (email=True). template and chat_triggers: see issue
+    (check them first with template_choice and chat_choice). Given while the
+    batch is still running, it is "Save for future" and warns the Chat space.
 
     A completion date after today is issuing early: it needs the right to
     (course.issue_early) and a reason. No date before the batch started.
@@ -180,6 +234,7 @@ def give(enrollment_ids, course_batch, *, user, completed_on=None, email=True, e
         raise Refused('Only students sitting in this batch can get its certificate.')
     made = issue(
         sorted(ids), course_batch, user=user, completed_on=completed_on, email=email, early_reason=early_reason,
+        template=template, chat_triggers=chat_triggers, before_batch_end=batch_running(course_batch),
     )
     return made, len(ids) - len(made)
 
@@ -305,16 +360,28 @@ def document_context(cert, *, web=False):
 
 
 def certificate_html(cert):
+    if cert.template_id:
+        from apps.course.certificate_templates import render
+
+        return render(cert)
     return render_to_string('course/pdf/certificate.html', document_context(cert))
 
 
 def web_html(cert):
     """The certificate as skillshikshya.com/verify-certificates shows it (the
     public check's ?html=1): the same page as the PDF, needing nothing from here."""
+    if cert.template_id:
+        from apps.course.certificate_templates import render
+
+        return render(cert)
     return render_to_string('course/pdf/certificate.html', document_context(cert, web=True))
 
 
 def certificate_pdf(cert):
+    if cert.template_id:
+        from apps.course import certificate_templates
+
+        return certificate_templates.pdf(certificate_templates.render(cert))
     from weasyprint import HTML
 
     return HTML(string=certificate_html(cert)).write_pdf()
@@ -366,12 +433,13 @@ def send(cert, *, user=None, again=False):
 
 
 def send_by_hand(cert, *, user):
-    """Send (or send again) from the list or the lead, and tell the Chat space."""
+    """Send (or send again) from the list or the lead, and tell the Chat space
+    when the certificate's "Send" notice is on."""
     from apps.course import certificate_chat
 
     before = cert.email_sent_at
     log = send(cert, user=user, again=True)
-    if cert.email_sent_at != before:
+    if cert.email_sent_at != before and cert.posts_to_chat(CHAT_SEND):
         certificate_chat.queue(
             certificate_chat.resend_card(cert, before) if before else certificate_chat.first_send_card(cert)
         )

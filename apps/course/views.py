@@ -9,15 +9,20 @@ from rest_framework.permissions import IsAuthenticated
 from django_filters.rest_framework import DjangoFilterBackend
 
 from apps.course import closing, services
-from apps.course.models import Course, Batch, BatchCost, BatchShift, Certificate, CourseBatch, CourseCategory
+from apps.course.models import (
+    CHAT_TRIGGER_CHOICES, Batch, BatchCost, BatchShift, Certificate, CertificateTemplate, Course, CourseBatch,
+    CourseCategory,
+)
 from apps.course.filters import CourseFilter, BatchFilter, CourseBatchFilter, CourseCategoryFilter
 from apps.course.money import batch_figures, figures_json
 from apps.course.serializers import (
     AddCostSerializer, BatchClosingSerializer, BatchCostSerializer, BatchSerializer,
-    CertificateSerializer, CloseSerializer, CourseBatchSerializer, CourseCategorySerializer, CourseSerializer,
+    CertificateSerializer, CertificateTemplateSerializer, ChatTriggersSerializer, CloseSerializer,
+    CourseBatchSerializer, CourseCategorySerializer, CourseSerializer, TemplatePreviewSerializer,
+    chat_triggers_field, template_field,
 )
 from apps.global_config.pagination import CustomPagination
-from apps.global_config.permissions import IsStaffOrHasPermission, OPEN, ReadRights, can, needs
+from apps.global_config.permissions import IsStaffOrHasPermission, OPEN, ReadRights, can, needs, needs_any
 
 
 class CourseCategoryViewSet(ReadRights, viewsets.ModelViewSet):
@@ -252,10 +257,17 @@ class CourseBatchViewSet(ReadRights, viewsets.ModelViewSet):
         With open checklist items it closes only when close_anyway is true;
         otherwise the reply is 400 with the checklist.
         """
+        from apps.course import certificates
+
         body = CloseSerializer(data=request.data)
         body.is_valid(raise_exception=True)
+        batch = self.get_object()
         try:
-            batch = services.close_batch(self.get_object(), user=request.user, **body.validated_data)
+            values = self._certificate_choices(batch, body.validated_data)
+        except certificates.Refused as refused:
+            return Response({'detail': str(refused)}, status=400)
+        try:
+            batch = services.close_batch(batch, user=request.user, **values)
         except closing.CloseBlocked as blocked:
             return Response(
                 {'detail': str(blocked.detail), 'checklist': self._checklist(blocked.check)}, status=400,
@@ -263,6 +275,15 @@ class CourseBatchViewSet(ReadRights, viewsets.ModelViewSet):
         reply = self._money_reply(batch)
         reply.data['certificates'] = self._given(batch.certificates_given, body.validated_data['send'])
         return reply
+
+    def _certificate_choices(self, batch, values):
+        """The body with template (an id) and chat_triggers checked: certificates.Refused when not allowed."""
+        from apps.course import certificates
+
+        values = dict(values)
+        values['template'] = certificates.template_choice(batch, values.pop('template', None))
+        values['chat_triggers'] = certificates.chat_choice(self.request.user, values.pop('chat_triggers', None))
+        return values
 
     @staticmethod
     def _given(made, send):
@@ -293,12 +314,20 @@ class CourseBatchViewSet(ReadRights, viewsets.ModelViewSet):
         """Mark a shift complete, with a reason: its students still studying are
         completed and each gets a certificate. Body: {"reason", "send"}: send true
         emails the certificates ("Save and send"), false only saves them
-        ("Save only"), left out follows the automatic Certificate email switch."""
+        ("Save only"), left out follows the automatic Certificate email switch.
+        Optional "template" and "chat_triggers" as for POST /certificates/give/."""
         from apps.course.serializers import CompleteShiftSerializer
+
+        from apps.course import certificates
 
         body = CompleteShiftSerializer(data=request.data)
         body.is_valid(raise_exception=True)
-        shift = services.complete_shift(self._shift(shift_pk), user=request.user, **body.validated_data)
+        shift = self._shift(shift_pk)
+        try:
+            values = self._certificate_choices(shift.course_batch, body.validated_data)
+        except certificates.Refused as refused:
+            return Response({'detail': str(refused)}, status=400)
+        shift = services.complete_shift(shift, user=request.user, **values)
         reply = self._batch_reply(shift.course_batch_id)
         reply.data['certificates'] = self._given(shift.certificates_given, body.validated_data['send'])
         return reply
@@ -390,6 +419,18 @@ class CourseBatchViewSet(ReadRights, viewsets.ModelViewSet):
         ))
 
 
+# What each Google Chat notice is, for the give form (GET /certificates/chat-notices/).
+CHAT_TRIGGER_HELP = {
+    'save': 'Posts "Certificate saved" when it is saved without emailing the student.',
+    'send': 'Posts "Certificate emailed" or "Certificate re-sent" when it is emailed later from the list or the lead.',
+    'save_and_send': 'Posts "Certificate issued and emailed" when it is saved and emailed in one go.',
+    'save_for_future': (
+        "Posts a red warning when it is given before the student's batch has finished "
+        '(the batch is still running, or the completion date is after today).'
+    ),
+}
+
+
 class GiveCertificatesSerializer(serializers.Serializer):
     course_batch = serializers.IntegerField()
     enrollments = serializers.ListField(child=serializers.IntegerField(), min_length=1, max_length=500)
@@ -399,6 +440,10 @@ class GiveCertificatesSerializer(serializers.Serializer):
     early_reason = serializers.CharField(required=False, allow_blank=True, max_length=255)
     # "Save and send" (true) or "Save only" (false).
     send = serializers.BooleanField(default=True)
+    # The design (else the course's template, the default one, or the built-in design).
+    template = template_field()
+    # The Google Chat notices it posts; left out: all. Needs course.choose_chat_notices.
+    chat_triggers = chat_triggers_field()
 
 
 class CertificateViewSet(ReadRights, mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSet):
@@ -423,6 +468,8 @@ class CertificateViewSet(ReadRights, mixins.DestroyModelMixin, viewsets.ReadOnly
             return [IsAuthenticated(), needs('course.delete_certificate')()]
         if self.action in ('send', 'give', 'cancel'):
             return [IsAuthenticated(), needs('lead.change_enrollment')()]
+        if self.action == 'chat_notices':
+            return [IsAuthenticated(), needs('course.choose_chat_notices')()]
         return [IsAuthenticated()]
 
     def perform_destroy(self, instance):
@@ -443,6 +490,32 @@ class CertificateViewSet(ReadRights, mixins.DestroyModelMixin, viewsets.ReadOnly
             qs = qs.filter(cancelled_at__isnull=True, completed_on__gt=nepal_today())
         return qs
 
+    @action(detail=False, methods=['get'], url_path='chat-notices')
+    def chat_notice_options(self, request, *args, **kwargs):
+        """The Google Chat notices a certificate can post, for the give form."""
+        from apps.course import certificate_chat, certificates
+
+        return Response({
+            'options': [
+                {'value': value, 'label': label, 'help': CHAT_TRIGGER_HELP[value]}
+                for value, label in CHAT_TRIGGER_CHOICES
+            ],
+            'default': [value for value, _ in CHAT_TRIGGER_CHOICES],
+            'can_choose': certificates.can_choose_chat(request.user),
+            'chat_space_set': bool(certificate_chat.webhook_url()),
+        })
+
+    @action(detail=True, methods=['patch'], url_path='chat-notices')
+    def chat_notices(self, request, *args, **kwargs):
+        """Change which Google Chat notices this certificate still posts (e.g. before sending it)."""
+        body = ChatTriggersSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        cert = self.get_object()
+        asked = set(body.validated_data['chat_triggers'])
+        cert.chat_triggers = [value for value, _ in CHAT_TRIGGER_CHOICES if value in asked]
+        cert.save(update_fields=['chat_triggers'])
+        return Response(self.get_serializer(cert).data)
+
     @action(detail=False, methods=['post'])
     def give(self, request, *args, **kwargs):
         """Give certificates to students sitting in a batch: saved only, or saved and emailed."""
@@ -452,13 +525,16 @@ class CertificateViewSet(ReadRights, mixins.DestroyModelMixin, viewsets.ReadOnly
 
         body = GiveCertificatesSerializer(data=request.data)
         body.is_valid(raise_exception=True)
-        batch = get_object_or_404(CourseBatch.objects.all(), pk=body.validated_data['course_batch'])
+        data = body.validated_data
+        batch = get_object_or_404(CourseBatch.objects.all(), pk=data['course_batch'])
         try:
+            template = certificates.template_choice(batch, data.get('template'))
+            chat_triggers = certificates.chat_choice(request.user, data.get('chat_triggers'))
             with transaction.atomic():
                 made, had = certificates.give(
-                    body.validated_data['enrollments'], batch, user=request.user,
-                    completed_on=body.validated_data.get('completed_on'), email=body.validated_data['send'],
-                    early_reason=body.validated_data.get('early_reason', ''),
+                    data['enrollments'], batch, user=request.user,
+                    completed_on=data.get('completed_on'), email=data['send'],
+                    early_reason=data.get('early_reason', ''), template=template, chat_triggers=chat_triggers,
                 )
         except certificates.Refused as e:
             return Response({'detail': str(e)}, status=400)
@@ -504,4 +580,87 @@ class CertificateViewSet(ReadRights, mixins.DestroyModelMixin, viewsets.ReadOnly
         return Response({
             'detail': 'Certificate sent.', 'to': log.to_email,
             'certificate': self.get_serializer(cert).data,
+        })
+
+
+class CertificateTemplateViewSet(ReadRights, viewsets.ModelViewSet):
+    """Certificate designs: HTML with {{tokens}} (apps.course.certificate_templates).
+
+    Anyone signed in can list them (the give form picks one); saving, changing
+    and deleting need the certificate template rights (admins have them).
+    ?active=true gives the ones turned on, ?course= the ones linked to a course,
+    ?search= finds a name. A template that certificates use can't be deleted:
+    turn it off instead. tokens/ lists the tokens; preview/ fills HTML with
+    made-up values (?as=pdf for the PDF).
+    """
+
+    read_perm = OPEN
+    serializer_class = CertificateTemplateSerializer
+    pagination_class = CustomPagination
+    filter_backends = [SearchFilter]
+    search_fields = ['name']
+    PREVIEW_PERMS = (
+        'course.add_certificatetemplate', 'course.change_certificatetemplate',
+    )
+
+    def get_queryset(self):
+        queryset = CertificateTemplate.objects.select_related('created_by', 'updated_by').prefetch_related(
+            'courses',
+        ).annotate(certificates_count=Count('certificates', distinct=True)).order_by('-is_default', 'name', 'id')
+        params = self.request.query_params
+        if params.get('active', '').lower() in ('true', '1'):
+            queryset = queryset.filter(is_active=True)
+        if params.get('course', '').isdigit():
+            queryset = queryset.filter(courses=params['course'])
+        return queryset
+
+    def get_permissions(self):
+        if self.action in ['create', 'update', 'partial_update', 'destroy']:
+            return [IsAuthenticated(), IsStaffOrHasPermission()]
+        if self.action == 'preview':
+            return [IsAuthenticated(), needs_any(*self.PREVIEW_PERMS)()]
+        return [IsAuthenticated()]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user, updated_by=self.request.user)
+
+    def perform_update(self, serializer):
+        serializer.save(updated_by=self.request.user)
+
+    def destroy(self, request, *args, **kwargs):
+        template = self.get_object()
+        used = template.certificates.count()
+        if used:
+            return Response(
+                {'detail': f'{used} certificate(s) use this template, so it can\'t be deleted. Turn it off instead.'},
+                status=400,
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=False, methods=['get'])
+    def tokens(self, request, *args, **kwargs):
+        """The {{tokens}} a template can use, and what each gives."""
+        from apps.course.certificate_templates import TOKENS
+
+        return Response([{'token': f'{{{{{name}}}}}', 'name': name, 'help': text} for name, text in TOKENS.items()])
+
+    @action(detail=False, methods=['post'])
+    def preview(self, request, *args, **kwargs):
+        """The HTML sent, filled with made-up values: {"html"} back, or the PDF with ?as=pdf."""
+        from django.http import HttpResponse
+
+        from apps.course import certificate_templates
+
+        body = TemplatePreviewSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        html = certificate_templates.with_page(
+            certificate_templates.fill(body.validated_data['html'], certificate_templates.sample_values()),
+            body.validated_data['page_size'],
+        )
+        if request.query_params.get('as') == 'pdf':
+            response = HttpResponse(certificate_templates.pdf(html), content_type='application/pdf')
+            response['Content-Disposition'] = 'inline; filename="Certificate-preview.pdf"'
+            return response
+        return Response({
+            'html': html, 'unknown_tokens': certificate_templates.unknown_tokens(body.validated_data['html']),
         })
