@@ -1187,6 +1187,22 @@ class LeadViewSet(ReadRights, viewsets.ModelViewSet):
                               for row in no_lead]
         return Response(result, status=status.HTTP_201_CREATED)
 
+    @action(detail=False, methods=['post'], url_path='bulk-message')
+    def bulk_message(self, request):
+        """One SMS or WhatsApp message to each picked person (at most 200), sent one
+        by one with a random pause between (apps.lead.messaging). dry_run=true
+        only says who would get it."""
+        from apps.lead.messaging_views import bulk_send
+
+        return bulk_send(request, self.get_queryset())
+
+    @action(detail=True, methods=['post'], url_path='send-message')
+    def send_message(self, request, pk=None):
+        """One SMS or WhatsApp message to this lead, sent at once."""
+        from apps.lead.messaging_views import send_to_lead
+
+        return send_to_lead(request, self.get_object())
+
     @action(detail=True, methods=['get'], url_path=r'emails/(?P<email_id>\d+)')
     def sent_email(self, request, pk=None, email_id=None):
         """An email written to this lead, as it went out."""
@@ -2230,6 +2246,14 @@ class LeadCallViewSet(ReadRights, viewsets.ModelViewSet):
             from apps.lead import next_batch as interests
 
             interests.record(Lead.objects.get(pk=lead.pk), user=self.request.user, **next_batch)
+        if instance.action_id or outcome_status is not None:
+            from apps.lead import automations
+
+            # Settings › Automations for this action and outcome (requirement 1).
+            automations.run(
+                lead, user=self.request.user, action=instance.action, status=outcome_status, call=instance,
+                has_next_followup=bool(instance.next_followup_at),
+            )
 
     def perform_update(self, serializer):
         from apps.lead.call_followups import number_for, sync_call_followup
@@ -2257,6 +2281,15 @@ class LeadCallViewSet(ReadRights, viewsets.ModelViewSet):
             from apps.lead import actions
 
             actions.apply(Lead.objects.get(pk=call.lead_id), call.action, user=self.request.user)
+        # A new action or outcome on the newest call runs its automations (each once per call).
+        new_action = call.action if call.action_id and call.action_id != action_before else None
+        if newest == call and (new_action is not None or outcome_status is not None):
+            from apps.lead import automations
+
+            automations.run(
+                call.lead, user=self.request.user, action=new_action, status=outcome_status, call=call,
+                has_next_followup=bool(call.next_followup_at),
+            )
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
@@ -2469,6 +2502,14 @@ class FollowUpViewSet(ReadRights, viewsets.ModelViewSet):
                 raise PermissionDenied("You can't log calls.")
             check_counselor(followup.lead, user)
         done = complete(followup, user=user, **data)
+        if data.get('action') is not None or data.get('status') is not None:
+            from apps.lead import automations
+
+            automations.run(
+                done.lead, user=user, action=data.get('action'), status=data.get('status'),
+                followup=done.followup, has_next_followup=done.next_followup is not None,
+            )
+            done.lead.refresh_from_db()
         context = self.get_serializer_context()
         return Response({
             'followup': FollowUpSerializer(done.followup, context=context).data,

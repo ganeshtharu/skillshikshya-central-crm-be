@@ -78,6 +78,12 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'apps.lead.tasks.sweep_voice_note_files_task',
         'schedule': crontab(hour=20, minute=15),
     },
+    # SMS/WhatsApp bulk sends whose next message is overdue (the worker
+    # restarted mid-send): carry on. See apps/lead/messaging.py.
+    'resume-message-batches': {
+        'task': 'apps.lead.tasks.resume_message_batches_task',
+        'schedule': 300,
+    },
 }
 
 
@@ -303,6 +309,21 @@ CERTIFICATE_CHAT_WEBHOOK_URL = os.environ.get('CERTIFICATE_CHAT_WEBHOOK_URL', ''
 # changes the address (for a local copy of Orbit chat, say).
 
 ORBITCHAT_API_URL = os.environ.get('ORBITCHAT_API_URL') or 'https://workspace.orbitchat.ai'
+
+# SMS (Easy Service) and WhatsApp (Branding Beam): see apps/lead/messaging.py.
+# A channel with no endpoint or key is "not set up": nothing is sent on it.
+EASY_SERVICE_SMS_ENDPOINT = os.environ.get('EASY_SERVICE_SMS_ENDPOINT', '')
+EASY_SERVICE_SMS_X_API_KEY = os.environ.get('EASY_SERVICE_SMS_X_API_KEY', '')
+# Sender names approved with Nepal Telecom and Ncell.
+NT_SENDER_ID = os.environ.get('NT_SENDER_ID', '')
+NCELL_SENDER_ID = os.environ.get('NCELL_SENDER_ID', '')
+BRANDING_BEAM_ENDPOINT = os.environ.get('BRANDING_BEAM_ENDPOINT', '')
+BRANDING_BEAM_X_API_KEY = os.environ.get('BRANDING_BEAM_X_API_KEY', '')
+# Branding Beam's own "typing" pause before each message, in milliseconds.
+BRANDING_BEAM_DELAY_MS = int(os.environ.get('BRANDING_BEAM_DELAY_MS') or 1500)
+# Secret part of the delivery report address given to the providers:
+# /api/message-reports/<sms|whatsapp>/?token=<this>. Blank: reports are refused.
+MESSAGE_WEBHOOK_TOKEN = os.environ.get('MESSAGE_WEBHOOK_TOKEN', '')
 
 # Public Skill Shikshya course catalog
 PUBLIC_COURSE_API_URL = os.environ.get('PUBLIC_COURSE_API_URL', 'https://base.skillshikshya.com/api/course/')

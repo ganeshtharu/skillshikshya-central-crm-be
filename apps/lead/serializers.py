@@ -770,7 +770,7 @@ class ReminderLogSerializer(serializers.ModelSerializer):
         model = ReminderLog
         fields = [
             'id', 'due_on', 'amount', 'step', 'step_display', 'channel', 'channel_display',
-            'sent_to', 'status', 'status_display', 'error', 'followup', 'created_at',
+            'sent_to', 'status', 'status_display', 'error', 'followup', 'message', 'created_at',
         ]
         read_only_fields = fields
 

@@ -134,7 +134,10 @@ class ReminderSettingsTests(MoneyFlowBase):
     def test_the_switch_and_days_are_the_reminder_settings(self):
         shown = self.reminder()
         self.assertFalse(shown['enabled'])
-        self.assertEqual(shown['reminder'], {'days_before': 3, 'late_days': 7, 'call_days': 15})
+        days = {name: shown['reminder'][name] for name in ('days_before', 'late_days', 'call_days')}
+        self.assertEqual(days, {'days_before': 3, 'late_days': 7, 'call_days': 15})
+        # The SMS / WhatsApp channels are off until turned on (apps.lead.reminders).
+        self.assertEqual((shown['reminder']['email_on'], shown['reminder']['sms_on']), (True, False))
         response = self.client.put(
             f'{self.URL}payment_reminder/',
             {'enabled': True, 'days_before': 5, 'late_days': 10, 'call_days': 20, 'cc': ['accounts@example.com']},

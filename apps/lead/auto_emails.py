@@ -7,7 +7,9 @@ off (when the email allows it) and copy other addresses (CC). The details
 tables, Teams sign-in and payment numbers stay as built, from the record.
 
 Payment reminder's switch and days are the workspace's ReminderConfig
-(apps.lead.reminders): the email page is where they are changed.
+(apps.lead.reminders): the email page is where they are changed, with its
+channels (email, SMS, WhatsApp), the steps that go by SMS / WhatsApp and the
+SMS and WhatsApp texts.
 """
 from dataclasses import dataclass, field
 
@@ -53,6 +55,8 @@ _VARS = [
     Var('due_on', 'Due on', '15 Jan 2027'),
     Var('certificate_number', 'Certificate number', 'CJRP270001'),
     Var('verify_link', 'Verify link', 'https://skillshikshya.com/verify-certificates/CJRP270001'),
+    # Payment reminder SMS / WhatsApp only (apps.lead.reminders): the student's fee page.
+    Var('fee_link', 'Fee page link', 'https://leads.skillshikshya.com/fees/sample'),
 ]
 VARS = {v.key: v for v in _VARS}
 PERSON = ('first_name', 'name', 'email', 'phone', 'course')
@@ -179,6 +183,29 @@ def reminder_config():
 
 
 REMINDER_DAYS = ('days_before', 'late_days', 'call_days')
+REMINDER_SWITCHES = ('email_on', 'sms_on', 'whatsapp_on')
+REMINDER_TEXTS = {'sms_text': 'sms', 'whatsapp_text': 'whatsapp'}
+
+
+def reminder_messages(config):
+    """The payment reminder's channels, message steps and texts, for its page."""
+    from apps.lead import messaging, reminders
+
+    return {
+        **{name: getattr(config, name) for name in REMINDER_SWITCHES},
+        'message_steps': reminders.message_steps(config),
+        'sms_text': reminders.text_for(messaging.SMS, config),
+        'whatsapp_text': reminders.text_for(messaging.WHATSAPP, config),
+        'built_in_sms_text': reminders.REMINDER_TEXT[messaging.SMS],
+        'built_in_whatsapp_text': reminders.REMINDER_TEXT[messaging.WHATSAPP],
+        # False: the server can't send on it yet (apps.lead.messaging.ready).
+        'sms_ready': messaging.ready(messaging.SMS),
+        'whatsapp_ready': messaging.ready(messaging.WHATSAPP),
+        'message_variables': [
+            {'key': key, 'label': VARS[key].label, 'sample': VARS[key].sample}
+            for key in reminders.MESSAGE_VARIABLES
+        ],
+    }
 
 
 def is_on(kind):
@@ -268,6 +295,7 @@ def payload(spec, row=None):
         config = reminder_config()
         enabled = config.is_active
         reminder = {name: getattr(config, name) for name in REMINDER_DAYS}
+        reminder.update(reminder_messages(config))
     return {
         'kind': spec.kind,
         'label': spec.label,
@@ -315,9 +343,16 @@ def save(kind, data, *, user):
         config = reminder_config()
         if 'enabled' in data:
             config.is_active = data['enabled']
-        for name in REMINDER_DAYS:
+        for name in (*REMINDER_DAYS, *REMINDER_SWITCHES, 'message_steps'):
             if name in data:
                 setattr(config, name, data[name])
+        from apps.lead import reminders
+
+        for name, channel in REMINDER_TEXTS.items():
+            if name in data:
+                value = (data[name] or '').strip()
+                # The built-in text is kept blank, so a later change to it reaches this workspace too.
+                setattr(config, name, '' if _same(value, reminders.REMINDER_TEXT[channel]) else value)
         config.save()
         row.enabled = config.is_active
     if spec.words:

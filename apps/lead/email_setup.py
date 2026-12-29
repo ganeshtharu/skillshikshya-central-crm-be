@@ -219,6 +219,36 @@ class AutoEmailSerializer(WordsSerializer):
     days_before = serializers.IntegerField(min_value=1, max_value=30, required=False)
     late_days = serializers.IntegerField(min_value=1, max_value=90, required=False)
     call_days = serializers.IntegerField(min_value=2, max_value=180, required=False)
+    # Payment reminder only: its channels, the steps that go by SMS / WhatsApp,
+    # and their texts (blank = the built-in one).
+    email_on = serializers.BooleanField(required=False)
+    sms_on = serializers.BooleanField(required=False)
+    whatsapp_on = serializers.BooleanField(required=False)
+    message_steps = serializers.ListField(
+        child=serializers.ChoiceField(choices=['before_due', 'due_today', 'late']),
+        required=False, min_length=1, max_length=3,
+    )
+    sms_text = serializers.CharField(required=False, allow_blank=True, trim_whitespace=False)
+    whatsapp_text = serializers.CharField(required=False, allow_blank=True, trim_whitespace=False)
+
+
+def _check_reminder_messages(data):
+    """The SMS / WhatsApp texts use only the reminder's variables and fit; one channel at least stays on."""
+    from apps.lead import messaging, reminders
+
+    errors = {}
+    for name, channel in auto_emails.REMINDER_TEXTS.items():
+        if name in data:
+            problem = messaging.text_problem(
+                data[name], channel, allowed=set(reminders.MESSAGE_VARIABLES), required=False,
+            )
+            if problem:
+                errors[name] = [problem]
+    config = auto_emails.reminder_config()
+    if not any(data.get(name, getattr(config, name)) for name in auto_emails.REMINDER_SWITCHES):
+        errors['email_on'] = ['Keep at least one of email, SMS or WhatsApp on.']
+    if errors:
+        raise serializers.ValidationError(errors)
 
 
 def _check_reminder_days(data):
@@ -292,6 +322,7 @@ def automatic_save(request, kind):
     _check_variables(kind, body.validated_data)
     if kind == Kind.PAYMENT_REMINDER:
         _check_reminder_days(body.validated_data)
+        _check_reminder_messages(body.validated_data)
     with transaction.atomic():
         row = auto_emails.save(kind, body.validated_data, user=request.user)
     return Response(auto_emails.payload(spec, row))
@@ -306,6 +337,11 @@ def automatic_reset(request, kind):
         row.subject = row.message = row.closing = row.signoff = ''
         row.updated_by = request.user
         row.save()
+    if kind == Kind.PAYMENT_REMINDER:
+        # Its SMS and WhatsApp texts go back to the built-in ones too.
+        config = auto_emails.reminder_config()
+        config.sms_text = config.whatsapp_text = ''
+        config.save(update_fields=['sms_text', 'whatsapp_text', 'updated_at'])
     return Response(auto_emails.payload(spec, row))
 
 

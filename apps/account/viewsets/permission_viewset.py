@@ -28,7 +28,12 @@ class PermissionViewSet(ReadRights, mixins.ListModelMixin, viewsets.GenericViewS
         'mentor', 'visit', 'training', 'expense',
         # OTJ (apps.otj): partners, their batches, members and partner payments.
         'partner', 'otjbatch', 'otjmember', 'otjpayment',
-    ]) | Q(content_type__app_label='course', codename__in=['issue_early', 'delete_certificate']) | Q(
+        # Saved SMS / WhatsApp texts, and Settings › Automations.
+        'messagetemplate', 'automation',
+    ]) | Q(
+        # Sending SMS and WhatsApp (apps.lead.messaging); the other message rights do nothing.
+        content_type__app_label='lead', codename__in=['send_sms', 'send_whatsapp'],
+    ) | Q(content_type__app_label='course', codename__in=['issue_early', 'delete_certificate']) | Q(
         # Bucket list: anyone works their own tasks; these see or change everyone's.
         content_type__app_label='tasks', codename__in=['view_all_tasks', 'change_all_tasks'],
     )).exclude(

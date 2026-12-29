@@ -479,6 +479,19 @@ def reminder_title(items):
     return 'Payment reminder'
 
 
+def reminder_values(enrollment, items):
+    """The {{variables}} of a payment reminder (email, SMS or WhatsApp) for these due items."""
+    items = sorted(items, key=lambda item: (item['due_on'] is not None, item['due_on']))
+    amount_due = sum((Decimal(item['amount']) for item in items), Decimal('0'))
+    first = items[0]['due_on'] if items else None
+    return {
+        **enrollment_values(enrollment),
+        'reminder': reminder_title(items),
+        'amount_due': npr(amount_due),
+        'due_on': day(first) if first else 'now',
+    }
+
+
 def payment_reminder(enrollment, items, *, user=None):
     """To the student: the amounts due soon, today or late, with the whole fee and the fee page.
 
@@ -488,14 +501,7 @@ def payment_reminder(enrollment, items, *, user=None):
     kind = EmailLog.Kind.PAYMENT_REMINDER
     items = sorted(items, key=lambda item: (item['due_on'] is not None, item['due_on']))
     paid, balance, discount = _paid(enrollment), _balance(enrollment), _discount(enrollment)
-    amount_due = sum((Decimal(item['amount']) for item in items), Decimal('0'))
-    first = items[0]['due_on'] if items else None
-    values = {
-        **enrollment_values(enrollment),
-        'reminder': reminder_title(items),
-        'amount_due': npr(amount_due),
-        'due_on': day(first) if first else 'now',
-    }
+    values = reminder_values(enrollment, items)
     words, texts = _words(kind, values)
     context = {
         'name': _name(enrollment),

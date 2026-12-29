@@ -10,7 +10,7 @@ This guide covers the low-risk parts of these requirements from "Skill Shikshya 
 | 6 | Batch screen: repeat, change course/batch, email | Nothing new | Row menu items and the bulk bar |
 | 8 | Mark batch complete in Master class | Nothing new | Add it to the batch card menu |
 
-**SMS and WhatsApp are not part of this.** They wait until the client picks providers. Show only Email for now, and keep the bar's layout ready for two more buttons.
+**SMS and WhatsApp** are now in `frontend-sms-whatsapp.md`: add them next to Email on the same bars. Automations (requirement 1) and SMS / WhatsApp payment reminders are in `frontend-automations.md`.
 
 Everything is additive: existing screens keep working. Paths start with `/api/`, and every call needs the usual `X-Workspace` header.
 

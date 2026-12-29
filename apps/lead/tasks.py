@@ -245,3 +245,29 @@ def recheck_online_payments_task():
     from apps.lead.online_pay import recheck_online_payments
 
     return recheck_online_payments()
+
+
+@shared_task(ignore_result=True, acks_late=True)
+def send_message_task(message_id):
+    """Send one SMS or WhatsApp message (apps.lead.messaging)."""
+    from apps.lead.messaging import deliver
+
+    deliver(message_id)
+
+
+@shared_task(ignore_result=True, acks_late=True)
+def send_message_batch_task(batch_id):
+    """Send a bulk send's next message, then come back after its random pause."""
+    from apps.lead.messaging import run_batch
+
+    gap = run_batch(batch_id)
+    if gap is not None:
+        send_message_batch_task.apply_async((batch_id,), countdown=gap)
+
+
+@shared_task(ignore_result=True)
+def resume_message_batches_task():
+    """Every 5 minutes: carry on bulk sends whose task was lost to a restart."""
+    from apps.lead.messaging import resume_stalled
+
+    return resume_stalled()

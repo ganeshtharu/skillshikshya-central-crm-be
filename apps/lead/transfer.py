@@ -224,6 +224,11 @@ def _move_emails(lead, workspace):
     from apps.global_config.models import EmailLog
 
     EmailLog._base_manager.filter(Q(lead=lead) | Q(enrollment__lead=lead)).update(workspace=workspace)
+    # So do its SMS / WhatsApp messages and automation runs (their bulk sends stay).
+    from apps.lead.models import AutomationRun, Message
+
+    Message._base_manager.filter(lead=lead).update(workspace=workspace)
+    AutomationRun._base_manager.filter(lead=lead).update(workspace=workspace)
 
 
 def _tell_old_workspace(lead, was):
