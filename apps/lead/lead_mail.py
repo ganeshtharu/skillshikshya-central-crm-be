@@ -371,6 +371,31 @@ def send_to_lead(lead, me, *, subject, body, template=None, to=None):
     return log
 
 
+def people_to_leads(lead_ids, student_ids, enrollment_ids):
+    """The lead ids to email, in the order picked, for picked leads, students and
+    enrollments (a student or an enrollment means its lead). Returns (lead ids,
+    students with no lead: [{id, name}]), which can't be emailed from here."""
+    from apps.lead.models import Enrollment
+    from apps.student.models import Student
+
+    order = list(lead_ids)
+    no_lead = []
+    if student_ids:
+        students = {s['pk']: s for s in Student.objects.filter(pk__in=student_ids).values('pk', 'lead_id', 'full_name')}
+        for pk in dict.fromkeys(student_ids):
+            row = students.get(pk)
+            if row is None:
+                continue
+            if row['lead_id'] is None:
+                no_lead.append({'id': pk, 'name': row['full_name']})
+            else:
+                order.append(row['lead_id'])
+    if enrollment_ids:
+        leads = dict(Enrollment.objects.filter(pk__in=enrollment_ids).values_list('pk', 'lead_id'))
+        order.extend(leads[pk] for pk in dict.fromkeys(enrollment_ids) if pk in leads)
+    return list(dict.fromkeys(order)), no_lead
+
+
 def check_bulk(leads, me, *, subject, body):
     """What sending to these leads would do: how many go, who has no email,
     and how many leads lack each variable used."""

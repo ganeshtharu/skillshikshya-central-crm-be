@@ -194,6 +194,11 @@ class CourseBatch(models.Model):
     mode = models.CharField(max_length=10, choices=Mode.choices, default=Mode.PHYSICAL)
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.UPCOMING)
     trainer = models.CharField(max_length=255, null=True, blank=True)
+    # Who chases this batch's dues (Dues page, requirement 9). For now it only groups and
+    # filters the Dues page; payment reminder calls still go to each lead's counselor.
+    dues_owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='dues_batches',
+    )
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -445,6 +450,76 @@ class BatchClosing(models.Model):
         raise ValidationError('Close and reopen rows cannot be deleted.')
 
 
+class CertificateTemplate(models.Model):
+    """A certificate design made on the CRM: HTML with {{tokens}} filled per
+    certificate (apps.course.certificate_templates). The same tokens as the
+    website admin's templates, so one made there can be pasted here.
+
+    Linked courses use it when a certificate is given without picking one;
+    is_default is the one used for every other course. With no template, the
+    built-in design (course/pdf/certificate.html) is used. A template that
+    certificates use can't be deleted: turn it off (is_active) instead.
+    """
+
+    workspace = workspace_field()
+    objects = WorkspaceManager()
+
+    class PageSize(models.TextChoices):
+        A4_PORTRAIT = 'a4_portrait', 'A4 portrait'
+        A4_LANDSCAPE = 'a4_landscape', 'A4 landscape'
+
+    name = models.CharField(max_length=120)
+    html = models.TextField()
+    # The sheet the design is made for: the PDF and printing use it, with no margins.
+    page_size = models.CharField(max_length=20, choices=PageSize.choices, default=PageSize.A4_PORTRAIT)
+    courses = models.ManyToManyField(Course, blank=True, related_name='certificate_templates')
+    is_default = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'course_certificate_templates'
+        ordering = ['-is_default', 'name']
+
+    def __str__(self):
+        return self.name
+
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        if self.is_default:  # one default per workspace
+            type(self)._base_manager.filter(workspace_id=self.workspace_id, is_default=True).exclude(
+                pk=self.pk,
+            ).update(is_default=False)
+
+
+# Google Chat notices a certificate may post, chosen when it is given
+# (apps.course.certificate_chat). Cancelling one and "student left before the
+# completion date" always post.
+CHAT_SAVE = 'save'                        # saved without emailing the student
+CHAT_SEND = 'send'                        # emailed later from the list or lead, or emailed again
+CHAT_SAVE_AND_SEND = 'save_and_send'      # saved and emailed in one go
+CHAT_SAVE_FOR_FUTURE = 'save_for_future'  # given before the student's batch has finished
+CHAT_TRIGGER_CHOICES = [
+    (CHAT_SAVE, 'Save'),
+    (CHAT_SEND, 'Send'),
+    (CHAT_SAVE_AND_SEND, 'Save and send'),
+    (CHAT_SAVE_FOR_FUTURE, 'Save for future'),
+]
+CHAT_TRIGGERS = [value for value, _ in CHAT_TRIGGER_CHOICES]
+
+
+def all_chat_triggers():
+    """Every notice on: what a certificate posts when no one chose."""
+    return list(CHAT_TRIGGERS)
+
+
 class Certificate(models.Model):
     """A completion certificate, given when the student's shift or batch is completed.
 
@@ -484,11 +559,20 @@ class Certificate(models.Model):
     # student was found to have left the batch before that date (warned once).
     early_reason = models.CharField(max_length=255, blank=True, default='')
     left_early_noticed_at = models.DateTimeField(null=True, blank=True)
+    # The design its PDF and verify page use; none is the built-in design.
+    template = models.ForeignKey(
+        CertificateTemplate, on_delete=models.PROTECT, null=True, blank=True, related_name='certificates',
+    )
+    # Which Google Chat notices it posts (CHAT_TRIGGERS), chosen when given.
+    chat_triggers = models.JSONField(default=all_chat_triggers, blank=True)
 
     class Meta:
         db_table = 'course_certificates'
         ordering = ['-issued_at', '-id']
-        permissions = [('issue_early', 'Can issue certificates early')]
+        permissions = [
+            ('issue_early', 'Can issue certificates early'),
+            ('choose_chat_notices', 'Can choose the Google Chat notices of certificates'),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=['enrollment', 'course_batch'], condition=models.Q(cancelled_at__isnull=True),
@@ -502,6 +586,10 @@ class Certificate(models.Model):
     @property
     def is_cancelled(self):
         return self.cancelled_at is not None
+
+    def posts_to_chat(self, trigger):
+        """Whether this Google Chat notice is on for the certificate."""
+        return self.chat_triggers is None or trigger in self.chat_triggers
 
     @property
     def issued_early(self):

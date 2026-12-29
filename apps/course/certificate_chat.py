@@ -2,8 +2,11 @@
 
 Every certificate given posts a card to the space saved on Settings ›
 Certificate: saved only, saved and emailed, emailed later, emailed again, or
-cancelled. A certificate dated after today also posts a red warning card for
-the senior management team. The cards copy the admin's
+cancelled. A certificate dated after today, or given while its batch is still
+running ("Save for future"), also posts a red warning card for the senior
+management team. Who gives it may turn the save, send, save-and-send and
+save-for-future cards off for that certificate (Certificate.chat_triggers);
+the cancelled and "left before the completion date" cards always post. The cards copy the admin's
 (skillshikshya-backend certificates/utilities/chat_notifications.py), with
 the buttons opening the CRM instead.
 
@@ -233,6 +236,12 @@ def cancelled_card(cert):
     )
 
 
+def _batch_end(cert):
+    """The batch's end date as a card line, when it has one."""
+    end = cert.course_batch.end_date if cert.course_batch_id else None
+    return [_text('Batch ends', _date(end), 'CLOCK')] if end else []
+
+
 def future_date_card(cert):
     d = _data(cert)
     ahead = (d['completed_on'] - _today()).days
@@ -265,8 +274,46 @@ def future_date_card(cert):
                     ),
                     _text('Days ahead of today', f'<b><font color="#B3261E">+{ahead} day{s.lower()}</font></b>', 'STAR'),
                     _text('Course · Batch', d['course_batch'], 'BOOKMARK'),
+                    *_batch_end(cert),
                     *([_text('Why early', escape(cert.early_reason), 'DESCRIPTION', wrap=True)]
                       if cert.early_reason else []),
+                ],
+            },
+            _student(d), _audit(d), _links(d),
+        ],
+    )
+
+
+def before_batch_end_card(cert):
+    """Given by hand while the student's batch is still running ("Save for future")."""
+    d = _data(cert)
+    end = cert.course_batch.end_date
+    if end:
+        left = (end - _today()).days
+        when = f"THE BATCH ENDS IN {left} DAY{'S' if left != 1 else ''}"
+        detail = f'its batch ends on <b>{_date(end)}</b>'
+    else:
+        when, detail = 'THE BATCH IS STILL RUNNING', 'its batch is still running (no end date set)'
+    return _card(
+        f"cert-before-batch-end-{d['id']}", '⚠️ Given before the batch ends',
+        f"{d['number']} · review before this reaches the student",
+        [
+            {'widgets': [
+                {'textParagraph': {'text': '🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥'}},
+                {'textParagraph': {'text': f'<b><font color="#B3261E">{when}</font></b>'}},
+                {'textParagraph': {'text': (
+                    f"<font color=\"#B3261E\">This certificate was given on <b>{_date(_today())}</b>, but {detail}. "
+                    'Make sure the student will finish the course.</font>'
+                )}},
+                {'textParagraph': {'text': '🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥'}},
+            ]},
+            {
+                'header': 'Certificate', 'collapsible': False,
+                'widgets': [
+                    _text('Number', f"<b>{d['number']}</b>", 'CONFIRMATION_NUMBER_ICON'),
+                    _text('Period', f"{_date(d['start_date'])} → {_date(d['completed_on'])}", 'CLOCK'),
+                    _text('Course · Batch', d['course_batch'], 'BOOKMARK'),
+                    *_batch_end(cert),
                 ],
             },
             _student(d), _audit(d), _links(d),
@@ -310,8 +357,19 @@ def queue(payload):
     transaction.on_commit(lambda: post_certificate_card.delay(payload))
 
 
-def notify_given(cert):
-    """A new certificate: the future-date warning when it applies, then saved or emailed."""
-    if is_future(cert):
-        queue(future_date_card(cert))
-    queue(sent_card(cert) if cert.email_sent_at else saved_card(cert))
+def notify_given(cert, *, before_batch_end=False):
+    """A new certificate: the "Save for future" warning when it applies (a
+    completion date after today, or given while the batch is still running),
+    then saved or emailed. Each only when that notice is on for the certificate."""
+    from apps.course.models import CHAT_SAVE, CHAT_SAVE_AND_SEND, CHAT_SAVE_FOR_FUTURE
+
+    if cert.posts_to_chat(CHAT_SAVE_FOR_FUTURE):
+        if is_future(cert):
+            queue(future_date_card(cert))
+        elif before_batch_end:
+            queue(before_batch_end_card(cert))
+    if cert.email_sent_at:
+        if cert.posts_to_chat(CHAT_SAVE_AND_SEND):
+            queue(sent_card(cert))
+    elif cert.posts_to_chat(CHAT_SAVE):
+        queue(saved_card(cert))

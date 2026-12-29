@@ -25,6 +25,9 @@ def park(lead, *, as_, user):
     lead.parked_by = user
     lead.save(update_fields=['parked_as', 'parked_at', 'parked_by', 'lead_score'])
     if as_ == NOT_INTERESTED:
+        from apps.lead import next_batch
+
+        next_batch.dropped(lead, user=user, reason=f'Moved to {label}.')
         FollowUp.objects.filter(lead=lead, status=FollowUp.Status.PENDING).update(
             status=FollowUp.Status.CANCELLED, updated_by=user, updated_at=timezone.now(),
         )

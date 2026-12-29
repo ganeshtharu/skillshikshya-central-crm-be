@@ -1,4 +1,4 @@
-from django.db.models.signals import post_save, pre_delete
+from django.db.models.signals import post_save, pre_delete, pre_save
 from django.dispatch import receiver
 from django.db.models import ProtectedError
 
@@ -61,3 +61,23 @@ def certificate_issued_early_left(sender, instance, created, **kwargs):
 
     enrollment_id = instance.enrollment_id
     transaction.on_commit(lambda: notice_left_early(enrollment_id))
+
+
+
+@receiver(pre_save, sender='course.CourseBatch')
+def remember_batch_start(sender, instance, **kwargs):
+    """Note the start date before a batch is saved, to see if it moved."""
+    if instance.pk:
+        instance._start_before = sender._base_manager.filter(pk=instance.pk).values_list(
+            'start_date', flat=True,
+        ).first()
+
+
+@receiver(post_save, sender='course.CourseBatch')
+def move_next_batch_followups(sender, instance, created, **kwargs):
+    """A batch's start date moved: its interested leads' follow-ups move with it (requirement 21)."""
+    if created or getattr(instance, '_start_before', instance.start_date) == instance.start_date:
+        return
+    from apps.lead import next_batch
+
+    next_batch.moved(instance)

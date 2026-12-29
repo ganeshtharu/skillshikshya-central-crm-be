@@ -19,7 +19,11 @@ from apps.lead.views import (
     GlobalCallViewSet,
 )
 
+from apps.lead.counselling_views import CounsellingSessionViewSet, PhysicalCounsellingViewSet
 from apps.lead.export_views import LeadExportViewSet
+from apps.lead.messaging_views import MessageBatchViewSet, MessageTemplateViewSet, MessageViewSet
+from apps.lead.automation_views import AutomationRunViewSet, AutomationViewSet
+from apps.lead import message_reports
 from apps.lead.b2b_views import (
     ExpenseViewSet, MentorCostViewSet, MentorViewSet, MoneySummaryView, TrainingPaymentViewSet, TrainingViewSet,
     VisitViewSet,
@@ -53,6 +57,12 @@ router.register(r'visits', VisitViewSet)
 router.register(r'trainings', TrainingViewSet)
 router.register(r'mentor-costs', MentorCostViewSet)
 router.register(r'expenses', ExpenseViewSet)
+router.register(r'physical-counselling', PhysicalCounsellingViewSet, basename='physical-counselling')
+router.register(r'messages', MessageViewSet, basename='message')
+router.register(r'message-batches', MessageBatchViewSet, basename='message-batch')
+router.register(r'message-templates', MessageTemplateViewSet, basename='message-template')
+router.register(r'automations', AutomationViewSet, basename='automation')
+router.register(r'automation-runs', AutomationRunViewSet, basename='automation-run')
 
 lead_router = DefaultRouter()
 lead_router.register(r'calls', LeadCallViewSet, basename='lead-call')
@@ -63,6 +73,7 @@ lead_router.register(r'voice-notes', VoiceNoteViewSet, basename='lead-voice-note
 lead_router.register(r'course-interests', LeadCourseInterestViewSet, basename='lead-course-interest')
 lead_router.register(r'enrollments', EnrollmentViewSet, basename='lead-enrollment')
 lead_router.register(r'contacts', LeadContactViewSet, basename='lead-contact')
+lead_router.register(r'physical-counselling', CounsellingSessionViewSet, basename='lead-counselling')
 
 training_router = DefaultRouter()
 training_router.register(r'payments', TrainingPaymentViewSet, basename='training-payment')
@@ -88,6 +99,7 @@ urlpatterns = [
     path('emails/automatic/<str:kind>/test/', email_setup.automatic_test, name='emails-automatic-test'),
     path('emails/design/', email_setup.design_settings, name='emails-design'),
     path('emails/preview/', email_setup.preview, name='emails-preview'),
+    path('message-reports/<str:channel>/', message_reports.report, name='message-reports'),
     path('', include(router.urls)),
     path('leads/<int:lead_pk>/', include(lead_router.urls)),
     path('leads/<int:lead_pk>/enrollments/<int:enrollment_pk>/', include(enrollment_router.urls)),

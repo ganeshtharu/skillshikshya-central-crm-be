@@ -615,8 +615,11 @@ def change_status(enrollment, status, *, reason, user):
 
 
 def mark_converted(lead, user=None):
-    """Note when the lead became a student (only the first time). It gets the Enrolled action."""
-    from apps.lead import actions
+    """Note when the lead became a student (only the first time). It gets the Enrolled action,
+    and its open follow-ups are cancelled (not its payment follow-ups), so nobody is
+    reminded to call someone who has already joined."""
+    from apps.lead import actions, next_batch
+    from apps.lead.followup_cancel import cancel_for_new_student
 
     if lead.is_converted:
         return
@@ -624,6 +627,8 @@ def mark_converted(lead, user=None):
     lead.converted_at = timezone.now()
     lead.save(update_fields=['is_converted', 'converted_at', 'lead_score'])
     actions.on_converted(lead, user=user)
+    next_batch.joined(lead, user=user)
+    cancel_for_new_student(lead, user=user)
 
 
 def hand_added_student(lead):

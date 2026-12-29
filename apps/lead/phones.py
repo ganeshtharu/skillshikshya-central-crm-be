@@ -21,6 +21,22 @@ def phone_key(raw):
     return digits[-10:]
 
 
+# A Nepal number written with its country code: 977 (or +977) and 10 digits, maybe spaced.
+WITH_977 = re.compile(r'^\+?\s*977[\s-]*(\d[\d\s-]*)$')
+
+
+def local_number(raw):
+    """The 10-digit local number when `raw` is 977 + 10 digits ("9779851070456",
+    "+977 985-1070456"); otherwise `raw` unchanged. WhatsApp gives numbers with 977
+    in front, and the CRM's call button can't dial those (requirement 24)."""
+    text = (raw or '').strip()
+    found = WITH_977.match(text)
+    if not found:
+        return raw
+    digits = re.sub(r'\D', '', found.group(1))
+    return digits if len(digits) == 10 else raw
+
+
 def _digits(field):
     return Func(
         F(field), Value('[^0-9]'), Value(''), Value('g'),

@@ -41,7 +41,7 @@ def _lock(batch):
 
 
 @transaction.atomic
-def close_batch(batch, *, reason, user, close_anyway=False):
+def close_batch(batch, *, reason, user, close_anyway=False, send=None, template=None, chat_triggers=None):
     """Close the batch, mark its students completed, and keep its figures as they are today.
 
     The close checklist (apps.course.closing) must be clear, or close_anyway
@@ -66,7 +66,12 @@ def close_batch(batch, *, reason, user, close_anyway=False):
         },
         **figures,
     )
-    certificates.issue([row['enrollment'] for row in completed], batch, user=user)
+    # send: True emails the certificates, False only saves them, None follows the email switch.
+    # template / chat_triggers: checked by the view (certificates.template_choice / chat_choice).
+    batch.certificates_given = certificates.issue(
+        [row['enrollment'] for row in completed], batch, user=user, email=send,
+        template=template, chat_triggers=chat_triggers,
+    )
     batch.status = CourseBatch.Status.CLOSED
     batch.save(update_fields=['status', 'updated_at'])
     return batch
@@ -148,7 +153,7 @@ def _lock_shift(batch_shift):
 
 
 @transaction.atomic
-def complete_shift(batch_shift, *, reason, user):
+def complete_shift(batch_shift, *, reason, user, send=None, template=None, chat_triggers=None):
     """Mark a shift complete: its students still studying are completed, each
     gets a certificate, and the shift takes no one new."""
     shift = _lock_shift(batch_shift)
@@ -164,7 +169,10 @@ def complete_shift(batch_shift, *, reason, user):
     shift.completed_by = user
     shift.completed = completed
     shift.save(update_fields=['completed_at', 'completed_by', 'completed'])
-    certificates.issue([row['enrollment'] for row in completed], batch, user=user)
+    shift.certificates_given = certificates.issue(
+        [row['enrollment'] for row in completed], batch, user=user, email=send,
+        template=template, chat_triggers=chat_triggers,
+    )
     return shift
 
 

@@ -606,6 +606,11 @@ class LeadChange(models.Model):
         # B2B: an expense of the organization, the same way; note is
         # '<title> · <amount>'.
         EXPENSE = 'expense', 'Expense'
+        # Interested in next batch (apps.lead.next_batch): to_value is the batch or
+        # course, note '<start date>'; from_value the batch it replaced.
+        NEXT_BATCH = 'next_batch', 'Interested in next batch'
+        # Physical counselling at the office (apps.lead.counselling): note is the remarks.
+        COUNSELLING = 'counsel', 'Physical counselling'
 
     lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name='changes')
     field = models.CharField(max_length=10, choices=Field.choices)
@@ -1739,6 +1744,13 @@ class FollowUp(models.Model):
     )
     completed_at = models.DateTimeField(null=True, blank=True)
     notes = models.TextField(null=True, blank=True)
+    # Cancelled: why, by whom and when (apps/lead/followup_cancel.py). Cleared if it is reopened.
+    cancel_reason = models.TextField(blank=True, default='')
+    cancelled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='followups_cancelled',
+    )
+    cancelled_at = models.DateTimeField(null=True, blank=True)
     branch = models.ForeignKey(
         'branch.Branch', on_delete=models.SET_NULL,
         null=True, blank=True, related_name='followups',
@@ -1769,9 +1781,17 @@ class FollowUp(models.Model):
         elif self.status != self.Status.COMPLETED:
             # Reopened (or never done): it has no done time.
             self.completed_at = None
+        if self.status == self.Status.CANCELLED:
+            if self.cancelled_at is None:
+                self.cancelled_at = timezone.now()
+        elif self.cancelled_at is not None or self.cancel_reason or self.cancelled_by_id:
+            # Reopened after a cancel: it is not cancelled any more.
+            self.cancelled_at, self.cancel_reason, self.cancelled_by = None, '', None
         update_fields = kwargs.get('update_fields')
         if update_fields is not None and 'status' in update_fields:
-            kwargs['update_fields'] = {*update_fields, 'completed_at'}
+            kwargs['update_fields'] = {
+                *update_fields, 'completed_at', 'cancelled_at', 'cancel_reason', 'cancelled_by',
+            }
         super().save(*args, **kwargs)
         self.lead.sync_followup_dates()
 
@@ -1780,6 +1800,86 @@ class FollowUp(models.Model):
         result = super().delete(*args, **kwargs)
         lead.sync_followup_dates()
         return result
+
+
+class CounsellingSession(models.Model):
+    """A physical (in-person) counselling session at the office, with its remarks
+    (requirement 28). Saving one turns the lead's Visited office on and puts the
+    lead in the Physical counselling list (apps/lead/counselling.py). A lead can
+    have several. What came next (the status and action picked after it) is kept
+    on the session too.
+    """
+
+    objects = ByLead()
+
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name='counselling_sessions')
+    remarks = models.TextField()
+    session_at = models.DateTimeField()
+    counselled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    # Picked in the "What's next?" popup after the remarks.
+    status_after = models.ForeignKey(
+        LeadStatus, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    action_after = models.ForeignKey(
+        LeadAction, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    followup = models.ForeignKey(
+        'lead.FollowUp', on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'lead_counselling_sessions'
+        ordering = ['-session_at', '-id']
+
+    def __str__(self):
+        return f'Physical counselling of lead {self.lead_id} on {self.session_at:%Y-%m-%d}'
+
+
+class NextBatchInterest(models.Model):
+    """A lead interested in a coming batch (Log a call › Interested in next batch, requirement 21).
+
+    Which batch (or, when it isn't made yet, the course) and when it starts. A
+    follow-up is set a week before the start, for the lead's counselor
+    (apps/lead/next_batch.py). One is active per lead; picking another batch
+    replaces it. Joining (becoming a student) or dropping out closes it.
+    """
+
+    objects = ByLead()
+
+    class Status(models.TextChoices):
+        ACTIVE = 'active', 'Interested'
+        JOINED = 'joined', 'Joined'
+        DROPPED = 'dropped', 'Dropped'
+        REPLACED = 'replaced', 'Changed to another batch'
+
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name='next_batch_interests')
+    course_batch = models.ForeignKey(
+        'course.CourseBatch', on_delete=models.SET_NULL, null=True, blank=True, related_name='interested',
+    )
+    course = models.ForeignKey(
+        'course.Course', on_delete=models.SET_NULL, null=True, blank=True, related_name='next_batch_interests',
+    )
+    start_date = models.DateField()
+    # The follow-up made a week before the start.
+    followup = models.ForeignKey(
+        FollowUp, on_delete=models.SET_NULL, null=True, blank=True, related_name='next_batch_interests',
+    )
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.ACTIVE, db_index=True)
+    closed_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'lead_next_batch_interests'
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f'{self.lead_id} interested in {self.course_batch or self.course} from {self.start_date}'
 
 
 class ReminderConfig(models.Model):
@@ -1793,6 +1893,15 @@ class ReminderConfig(models.Model):
     days_before = models.PositiveSmallIntegerField(default=3)
     late_days = models.PositiveSmallIntegerField(default=7)
     call_days = models.PositiveSmallIntegerField(default=15)
+    # Which channels the reminder goes on (apps.lead.reminders). Email as
+    # before; SMS and WhatsApp off until turned on. Blank text = the built-in one.
+    email_on = models.BooleanField(default=True)
+    sms_on = models.BooleanField(default=False)
+    whatsapp_on = models.BooleanField(default=False)
+    sms_text = models.TextField(blank=True, default='')
+    whatsapp_text = models.TextField(blank=True, default='')
+    # The steps that also go by SMS / WhatsApp: before_due, due_today, late.
+    message_steps = models.JSONField(default=list, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -1833,6 +1942,7 @@ class ReminderLog(models.Model):
     class Channel(models.TextChoices):
         EMAIL = 'email', 'Email'
         SMS = 'sms', 'SMS'
+        WHATSAPP = 'whatsapp', 'WhatsApp'
         FOLLOW_UP = 'follow_up', 'Follow-up'
 
     class Status(models.TextChoices):
@@ -1855,6 +1965,11 @@ class ReminderLog(models.Model):
         'lead.FollowUp', on_delete=models.SET_NULL,
         null=True, blank=True, related_name='+',
     )
+    # An SMS or WhatsApp reminder: its message, which says how it went.
+    message = models.ForeignKey(
+        'lead.Message', on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='reminder_logs',
+    )
     branch = models.ForeignKey(
         'branch.Branch', on_delete=models.SET_NULL,
         null=True, blank=True, related_name='reminder_logs',
@@ -1866,9 +1981,9 @@ class ReminderLog(models.Model):
         ordering = ['-created_at', '-id']
         constraints = [
             models.UniqueConstraint(
-                fields=['enrollment', 'due_on', 'step'],
+                fields=['enrollment', 'due_on', 'step', 'channel'],
                 condition=~models.Q(status='failed'),
-                name='reminder_once_per_due_date_and_step',
+                name='reminder_once_per_due_date_step_channel',
             ),
         ]
 
@@ -2335,3 +2450,255 @@ class Expense(models.Model):
     def __str__(self):
         return self.title
 
+
+
+class MessageBatch(models.Model):
+    """One SMS or WhatsApp send to many people. The messages go one by one,
+    with a random pause of gap_min to gap_max seconds between two of them, so
+    the number doesn't look like a spammer's (apps.lead.messaging)."""
+
+    workspace = workspace_field()
+    objects = WorkspaceManager()
+
+    class Status(models.TextChoices):
+        RUNNING = 'running', 'Sending'
+        DONE = 'done', 'Done'
+        CANCELLED = 'cancelled', 'Cancelled'
+
+    channel = models.CharField(max_length=10, choices=[('sms', 'SMS'), ('whatsapp', 'WhatsApp')])
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.RUNNING)
+    # As written, with its {{variables}}; each message has its own filled text.
+    text = models.TextField()
+    gap_min = models.PositiveIntegerField(default=0)
+    gap_max = models.PositiveIntegerField(default=0)
+    # When the next message is due; null when none is left.
+    next_send_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'lead_message_batches'
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f'{self.get_channel_display()} batch {self.pk} ({self.status})'
+
+
+class Message(models.Model):
+    """One SMS or WhatsApp message to a lead (or a number typed in), as it went out."""
+
+    workspace = workspace_field()
+    objects = WorkspaceManager()
+
+    class Channel(models.TextChoices):
+        SMS = 'sms', 'SMS'
+        WHATSAPP = 'whatsapp', 'WhatsApp'
+
+    class Status(models.TextChoices):
+        QUEUED = 'queued', 'Waiting'
+        SENDING = 'sending', 'Sending'
+        SENT = 'sent', 'Sent'
+        FAILED = 'failed', 'Not sent'
+        CANCELLED = 'cancelled', 'Cancelled'
+
+    class Source(models.TextChoices):
+        MANUAL = 'manual', 'Sent by hand'
+        BULK = 'bulk', 'Bulk send'
+        AUTOMATION = 'automation', 'Automation'
+        REMINDER = 'reminder', 'Payment reminder'
+
+    class Delivery(models.TextChoices):
+        # What the provider later reported (apps.lead.message_reports); blank until it does.
+        UNKNOWN = '', 'No report'
+        DELIVERED = 'delivered', 'Delivered'
+        READ = 'read', 'Read'
+        FAILED = 'failed', 'Not delivered'
+
+    channel = models.CharField(max_length=10, choices=Channel.choices)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.QUEUED)
+    source = models.CharField(max_length=12, choices=Source.choices, default=Source.MANUAL)
+    # As sent: 10 digits for SMS, +977… for WhatsApp.
+    to_phone = models.CharField(max_length=20)
+    text = models.TextField()
+    error = models.TextField(blank=True, default='')
+    # What the provider answered, for checking a send.
+    response = models.JSONField(null=True, blank=True)
+    # The provider's id for it (Easy Service's batch_id, Branding Beam's
+    # providerMsgId): how a delivery report finds the message.
+    provider_id = models.CharField(max_length=100, blank=True, default='', db_index=True)
+    # SMS: how many SMS it took and what it cost, as Easy Service said.
+    parts = models.PositiveSmallIntegerField(null=True, blank=True)
+    cost = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    delivery = models.CharField(max_length=10, choices=Delivery.choices, blank=True, default='')
+    delivered_at = models.DateTimeField(null=True, blank=True)
+    read_at = models.DateTimeField(null=True, blank=True)
+    lead = models.ForeignKey(Lead, on_delete=models.SET_NULL, null=True, blank=True, related_name='messages')
+    batch = models.ForeignKey(
+        MessageBatch, on_delete=models.SET_NULL, null=True, blank=True, related_name='messages',
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    sent_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'lead_messages'
+        ordering = ['-created_at', '-id']
+        indexes = [
+            models.Index(fields=['lead', '-created_at'], name='lead_message_lead_idx'),
+            models.Index(fields=['batch', 'status'], name='lead_message_batch_idx'),
+        ]
+        permissions = [
+            ('send_sms', 'Can send SMS to leads'),
+            ('send_whatsapp', 'Can send WhatsApp messages to leads'),
+        ]
+
+    def __str__(self):
+        return f'{self.get_channel_display()} to {self.to_phone} ({self.status})'
+
+
+class MessageEvent(models.Model):
+    """A delivery report a provider sent to the CRM, kept as it came
+    (apps.lead.message_reports). Kept even when no message matches, so the
+    reports can be checked against the provider's docs."""
+
+    channel = models.CharField(max_length=10, choices=Message.Channel.choices)
+    provider_id = models.CharField(max_length=100, blank=True, default='')
+    # The provider's own word for the state, e.g. DELIVERY_ACK.
+    state = models.CharField(max_length=60, blank=True, default='')
+    message = models.ForeignKey(Message, on_delete=models.SET_NULL, null=True, blank=True, related_name='events')
+    payload = models.JSONField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'lead_message_events'
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f'{self.get_channel_display()} report {self.state or "?"} ({self.provider_id or "no id"})'
+
+
+class MessageTemplate(models.Model):
+    """A saved SMS or WhatsApp text anyone who sends messages can pick.
+
+    The text has {{variables}}, filled per lead when sent (apps.lead.lead_mail).
+    channel '' means it is offered for both SMS and WhatsApp.
+    """
+
+    workspace = workspace_field()
+    objects = WorkspaceManager()
+
+    name = models.CharField(max_length=120)
+    channel = models.CharField(
+        max_length=10, blank=True, default='', choices=[('', 'SMS and WhatsApp'), *Message.Channel.choices],
+    )
+    text = models.TextField()
+    use_count = models.PositiveIntegerField(default=0, editable=False)
+    last_used_at = models.DateTimeField(null=True, blank=True, editable=False)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'lead_message_templates'
+        ordering = ['-use_count', 'name']
+
+    def __str__(self):
+        return self.name
+
+
+class Automation(models.Model):
+    """When a call (or a follow-up) ends with this action or status, do these
+    steps for the lead: Settings › Automations (apps.lead.automations).
+
+    steps is a list, done in order; each is one of
+      {"type": "followup", "days": 1, "time": "10:00" | null, "purpose": "...", "assign_to": "counselor" | "caller"}
+      {"type": "followup", "hours": 2, "purpose": "...", "assign_to": ...}
+      {"type": "email", "template": <EmailTemplate id>}
+      {"type": "sms", "text": "..."}
+      {"type": "whatsapp", "text": "..."}
+      {"type": "status", "status": <LeadStatus id>}
+    """
+
+    workspace = workspace_field()
+    objects = WorkspaceManager()
+
+    class Trigger(models.TextChoices):
+        ACTION = 'action', 'Action picked'
+        STATUS = 'status', 'Call outcome (status)'
+
+    name = models.CharField(max_length=120)
+    is_active = models.BooleanField(default=True)
+    trigger = models.CharField(max_length=10, choices=Trigger.choices)
+    action = models.ForeignKey(
+        LeadAction, on_delete=models.CASCADE, null=True, blank=True, related_name='automations',
+    )
+    status = models.ForeignKey(
+        LeadStatus, on_delete=models.CASCADE, null=True, blank=True, related_name='automations',
+    )
+    steps = models.JSONField(default=list)
+    position = models.PositiveSmallIntegerField(default=0)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'lead_automations'
+        ordering = ['position', 'id']
+
+    def __str__(self):
+        return self.name
+
+
+class AutomationRun(models.Model):
+    """One automation done for one lead: what each step did."""
+
+    workspace = workspace_field()
+    objects = WorkspaceManager()
+
+    automation = models.ForeignKey(
+        Automation, on_delete=models.SET_NULL, null=True, blank=True, related_name='runs',
+    )
+    # Kept as it was, so the run still says which one after it is renamed or deleted.
+    automation_name = models.CharField(max_length=120)
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name='automation_runs')
+    call = models.ForeignKey(
+        LeadCall, on_delete=models.SET_NULL, null=True, blank=True, related_name='automation_runs',
+    )
+    followup = models.ForeignKey(
+        FollowUp, on_delete=models.SET_NULL, null=True, blank=True, related_name='automation_runs',
+    )
+    # What set it off, e.g. "Action: Switched off".
+    reason = models.CharField(max_length=200, blank=True, default='')
+    # [{type, result: done | skipped | failed, detail, message?, followup?, email?}]
+    steps = models.JSONField(default=list)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'lead_automation_runs'
+        ordering = ['-created_at', '-id']
+        constraints = [
+            # A call runs each automation once, even when it is edited again.
+            models.UniqueConstraint(fields=['automation', 'call'], name='automation_once_per_call'),
+            models.UniqueConstraint(fields=['automation', 'followup'], name='automation_once_per_followup'),
+        ]
+
+    def __str__(self):
+        return f'{self.automation_name} for lead {self.lead_id}'

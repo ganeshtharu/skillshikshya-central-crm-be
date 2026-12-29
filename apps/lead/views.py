@@ -584,7 +584,15 @@ class LeadViewSet(ReadRights, viewsets.ModelViewSet):
                 lead=OuterRef('pk'), kind=EmailLog.Kind.LEAD_EMAIL,
                 status__in=[EmailLog.Status.QUEUED, EmailLog.Status.SENT],
             ).order_by('-created_at', '-id')
-            qs = qs.prefetch_related('contacts').annotate(
+            from apps.lead.models import NextBatchInterest
+
+            # Interested in next batch: the active one, for the Next batch tab's Batch and Start columns.
+            active_next_batch = Prefetch(
+                'next_batch_interests', to_attr='active_next_batch',
+                queryset=NextBatchInterest._base_manager.filter(status=NextBatchInterest.Status.ACTIVE)
+                .select_related('course_batch', 'course', 'followup'),
+            )
+            qs = qs.prefetch_related('contacts', active_next_batch).annotate(
                 last_call_at=Subquery(newest.values('call_timestamp')[:1]),
                 last_call_outcome=Subquery(newest.values('outcome')[:1]),
                 other_activity_at=Subquery(other.values('activity_at')[:1]),
@@ -1154,7 +1162,8 @@ class LeadViewSet(ReadRights, viewsets.ModelViewSet):
     @action(detail=False, methods=['post'], url_path='bulk-email')
     def bulk_email(self, request):
         """One email to each picked lead (at most 200), filled with its own details.
-        dry_run=true only says who would get it and what is missing."""
+        dry_run=true only says who would get it and what is missing. From the student
+        lists, send students or enrollments instead of (or with) leads: each means its lead."""
         from apps.lead import lead_mail
 
         body = BulkEmailSerializer(data=request.data)
@@ -1165,14 +1174,34 @@ class LeadViewSet(ReadRights, viewsets.ModelViewSet):
             self.get_queryset().filter(pk__in=data['leads']).select_related('branch').prefetch_related('contacts'),
             key=lambda lead: order[lead.pk],
         )
+        # Students picked on a student list who have no lead: listed, not emailed.
+        no_lead = data['no_lead']
         if data['dry_run']:
-            return Response(lead_mail.check_bulk(
+            return Response({**lead_mail.check_bulk(
                 leads, request.user, subject=data.get('subject', ''), body=data.get('body', ''),
-            ))
+            ), 'no_lead': no_lead})
         result = lead_mail.send_to_leads(
             leads, request.user, subject=data['subject'], body=data['body'], template=data.get('template'),
         )
+        result['skipped'] += [{'id': row['id'], 'name': row['name'], 'reason': 'No lead', 'student': True}
+                              for row in no_lead]
         return Response(result, status=status.HTTP_201_CREATED)
+
+    @action(detail=False, methods=['post'], url_path='bulk-message')
+    def bulk_message(self, request):
+        """One SMS or WhatsApp message to each picked person (at most 200), sent one
+        by one with a random pause between (apps.lead.messaging). dry_run=true
+        only says who would get it."""
+        from apps.lead.messaging_views import bulk_send
+
+        return bulk_send(request, self.get_queryset())
+
+    @action(detail=True, methods=['post'], url_path='send-message')
+    def send_message(self, request, pk=None):
+        """One SMS or WhatsApp message to this lead, sent at once."""
+        from apps.lead.messaging_views import send_to_lead
+
+        return send_to_lead(request, self.get_object())
 
     @action(detail=True, methods=['get'], url_path=r'emails/(?P<email_id>\d+)')
     def sent_email(self, request, pk=None, email_id=None):
@@ -1228,9 +1257,12 @@ class GlobalFollowUpViewSet(ReadRights, viewsets.ReadOnlyModelViewSet):
     ordering = ['-scheduled_at']
 
     def get_queryset(self):
-        return FollowUp.objects.select_related(
-            'lead', 'lead__primary_course', 'lead__source', 'assigned_to', 'enrollment__course',
-        )
+        from apps.lead.followup_remarks import with_remarks
+
+        return with_remarks(FollowUp.objects.select_related(
+            'lead', 'lead__primary_course', 'lead__source', 'assigned_to', 'enrollment__course', 'cancelled_by',
+            'updated_by',
+        ))
 
     def get_permissions(self):
         if self.action in ['list', 'retrieve', 'summary']:
@@ -1277,7 +1309,43 @@ class GlobalEnrollmentViewSet(ReadRights, viewsets.ReadOnlyModelViewSet):
     def get_permissions(self):
         if self.action in ['list', 'retrieve']:
             return [IsAuthenticated()]
+        if self.action == 'send_reminders':
+            return [IsAuthenticated(), needs('lead.change_enrollment')()]
         return [IsAuthenticated(), IsStaffOrHasPermission()]
+
+    @action(detail=False, methods=['post'], url_path='send-reminders')
+    def send_reminders(self, request):
+        """Email a payment reminder now to each picked student (Dues page, requirement 9).
+        Body: {"enrollments": [ids]} (at most 200). The same email as the student sheet's
+        Send reminder. Each comes back sent, or skipped with why."""
+        from apps.global_config.models import EmailLog
+        from apps.lead.lead_mail import BULK_LIMIT
+        from apps.lead.reminders import send_now
+
+        ids = request.data.get('enrollments')
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, int) for i in ids):
+            raise ValidationError({'enrollments': 'Pick at least one student.'})
+        ids = list(dict.fromkeys(ids))
+        if len(ids) > BULK_LIMIT:
+            raise ValidationError({'enrollments': f'Pick at most {BULK_LIMIT} students at a time.'})
+        found = {e.pk: e for e in Enrollment.objects.filter(pk__in=ids).select_related('lead', 'student')}
+        sent, skipped = [], []
+        for pk in ids:
+            enrollment = found.get(pk)
+            if enrollment is None:
+                skipped.append({'enrollment': pk, 'name': None, 'reason': 'Not found'})
+                continue
+            name = enrollment.student.full_name if enrollment.student_id else enrollment.lead.display_name
+            email = send_now(enrollment, user=request.user)
+            if email is None:
+                skipped.append({'enrollment': pk, 'name': name, 'reason': 'Nothing is left to pay'})
+            elif email.status == EmailLog.Status.SKIPPED:
+                skipped.append({'enrollment': pk, 'name': name, 'reason': 'No email address'})
+            elif email.status == EmailLog.Status.FAILED:
+                skipped.append({'enrollment': pk, 'name': name, 'reason': email.error or 'The email was not sent'})
+            else:
+                sent.append({'enrollment': pk, 'name': name, 'to': email.to_email})
+        return Response({'sent': len(sent), 'sent_to': sent, 'skipped': skipped})
 
 
 class GlobalPaymentViewSet(ReadRights, viewsets.ReadOnlyModelViewSet):
@@ -2099,6 +2167,28 @@ def check_action_right(action, user):
         raise PermissionDenied("You can't move leads to another tab.")
 
 
+def switch_course(lead, course, *, user):
+    """Make `course` the lead's main course from a call (Next action "Switch course").
+
+    Saved like an edit of the lead's Course field, so the history shows
+    "Course: old → new" by the person who logged the call. The old course's
+    enquiry stays (no longer primary), so what they first asked about is kept.
+    The person logging the call needs no right to edit the lead.
+    """
+    from apps.lead.edit_history import LEAD_FIELDS, record_edits, snapshot
+    from apps.lead.enquiries import ensure_primary_enquiry
+
+    fields = {'primary_course': LEAD_FIELDS['primary_course']}
+    lead = Lead.objects.get(pk=lead.pk)
+    before = snapshot(lead, fields)
+    lead.primary_course = course
+    lead._changed_by = user
+    lead.save(update_fields=['primary_course', 'lead_score'])
+    record_edits(lead, before, snapshot(lead, fields), fields=fields, user=user)
+    ensure_primary_enquiry(lead, user=user)
+    return lead
+
+
 class LeadCallViewSet(ReadRights, viewsets.ModelViewSet):
     read_perm = 'lead.view_leadcall'
     serializer_class = LeadCallSerializer
@@ -2120,6 +2210,8 @@ class LeadCallViewSet(ReadRights, viewsets.ModelViewSet):
         check_counselor(lead, self.request.user)
         check_action_right(serializer.validated_data.get('action'), self.request.user)
         outcome_status = serializer.validated_data.get('status')
+        new_course = serializer.validated_data.get('switch_course')
+        next_batch = serializer.validated_data.get('next_batch')
         create_call = lambda: serializer.save(lead=lead, created_by=self.request.user)  # noqa: E731
         if serializer.validated_data.get('direction') == LeadCall.Direction.WHATSAPP:
             # A WhatsApp call uses no call minutes.
@@ -2148,6 +2240,20 @@ class LeadCallViewSet(ReadRights, viewsets.ModelViewSet):
             from apps.lead.call_followups import sync_call_followup
 
             sync_call_followup(instance, self.request.user)
+        if new_course is not None and new_course.pk != lead.primary_course_id:
+            switch_course(lead, new_course, user=self.request.user)
+        if next_batch:
+            from apps.lead import next_batch as interests
+
+            interests.record(Lead.objects.get(pk=lead.pk), user=self.request.user, **next_batch)
+        if instance.action_id or outcome_status is not None:
+            from apps.lead import automations
+
+            # Settings › Automations for this action and outcome (requirement 1).
+            automations.run(
+                lead, user=self.request.user, action=instance.action, status=outcome_status, call=instance,
+                has_next_followup=bool(instance.next_followup_at),
+            )
 
     def perform_update(self, serializer):
         from apps.lead.call_followups import number_for, sync_call_followup
@@ -2175,6 +2281,15 @@ class LeadCallViewSet(ReadRights, viewsets.ModelViewSet):
             from apps.lead import actions
 
             actions.apply(Lead.objects.get(pk=call.lead_id), call.action, user=self.request.user)
+        # A new action or outcome on the newest call runs its automations (each once per call).
+        new_action = call.action if call.action_id and call.action_id != action_before else None
+        if newest == call and (new_action is not None or outcome_status is not None):
+            from apps.lead import automations
+
+            automations.run(
+                call.lead, user=self.request.user, action=new_action, status=outcome_status, call=call,
+                has_next_followup=bool(call.next_followup_at),
+            )
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
@@ -2190,6 +2305,11 @@ class LeadCallViewSet(ReadRights, viewsets.ModelViewSet):
         data['remaining_minutes'] = (
             remaining_seconds // 60 if remaining_seconds is not None else None
         )
+        if serializer.validated_data.get('switch_course') is not None:
+            # The lead's main course now (Next action "Switch course").
+            data['primary_course'] = Lead.objects.filter(pk=instance.lead_id).values_list(
+                'primary_course', flat=True,
+            ).first()
         headers = self.get_success_headers(data)
         return Response(data, status=status.HTTP_201_CREATED, headers=headers)
 
@@ -2198,6 +2318,42 @@ class LeadCallViewSet(ReadRights, viewsets.ModelViewSet):
             {'detail': 'Call records cannot be deleted.'},
             status=status.HTTP_405_METHOD_NOT_ALLOWED,
         )
+
+    @action(detail=False, methods=['post'], url_path='not-received')
+    def not_received(self, request, lead_pk=None):
+        """The "Call not received" button: logs an outbound call nobody picked up and
+        sets a follow-up for tomorrow (any time; Sunday instead of Saturday).
+
+        The lead's status is never changed (requirement 2): a lead that is
+        "Switched off" stays "Switched off". Body (all optional):
+        {"call_timestamp": ISO time, default now; "phone_number": the number rung,
+        default the lead's phone}. Answers like POST .../calls/.
+        """
+        from datetime import datetime, timedelta
+
+        from apps.lead.followup_time import ANY_TIME, NEPAL, skip_day_off
+
+        CALL_NOT_RECEIVED = 'Call not received'
+        lead = lead_or_404(lead_pk)
+        tomorrow = timezone.now().astimezone(NEPAL).date() + timedelta(days=1)
+        when = skip_day_off(datetime.combine(tomorrow, ANY_TIME, tzinfo=NEPAL))
+        data = {
+            'call_timestamp': request.data.get('call_timestamp') or timezone.now().isoformat(),
+            'caller': request.user.name or request.user.email,
+            'direction': LeadCall.Direction.OUTBOUND,
+            'outcome': CALL_NOT_RECEIVED,
+            'duration_seconds': 0,
+            'notes': CALL_NOT_RECEIVED,
+            'next_followup_at': when.isoformat(),
+            'phone_number': request.data.get('phone_number') or lead.phone or '',
+        }
+        return self._create_from(data)
+
+    def _create_from(self, data):
+        serializer = self.get_serializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        self.perform_create(serializer)
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
 
     @action(
         detail=True, methods=['get', 'post', 'delete'],
@@ -2256,7 +2412,7 @@ class LeadCallViewSet(ReadRights, viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in ['create', 'update', 'partial_update', 'destroy']:
             permission_classes = [IsAuthenticated, IsStaffOrHasPermission]
-        elif self.action == 'recording' and self.request.method not in SAFE_METHODS:
+        elif self.action == 'not_received' or (self.action == 'recording' and self.request.method not in SAFE_METHODS):
             return [IsAuthenticated(), needs('lead.add_leadcall')()]
         else:
             permission_classes = [IsAuthenticated]
@@ -2305,9 +2461,11 @@ class FollowUpViewSet(ReadRights, viewsets.ModelViewSet):
     ordering = ['-scheduled_at']
 
     def get_queryset(self):
-        return FollowUp.objects.filter(lead_id=self.kwargs['lead_pk']).select_related(
-            'assigned_to', 'created_by', 'updated_by', 'enrollment__course',
-        )
+        from apps.lead.followup_remarks import with_remarks
+
+        return with_remarks(FollowUp.objects.filter(lead_id=self.kwargs['lead_pk']).select_related(
+            'lead', 'assigned_to', 'created_by', 'updated_by', 'enrollment__course', 'cancelled_by',
+        ))
 
     # Saving a follow-up updates the lead's next follow-up and last contacted
     # dates (FollowUp.save). It goes to an active user.
@@ -2344,6 +2502,14 @@ class FollowUpViewSet(ReadRights, viewsets.ModelViewSet):
                 raise PermissionDenied("You can't log calls.")
             check_counselor(followup.lead, user)
         done = complete(followup, user=user, **data)
+        if data.get('action') is not None or data.get('status') is not None:
+            from apps.lead import automations
+
+            automations.run(
+                done.lead, user=user, action=data.get('action'), status=data.get('status'),
+                followup=done.followup, has_next_followup=done.next_followup is not None,
+            )
+            done.lead.refresh_from_db()
         context = self.get_serializer_context()
         return Response({
             'followup': FollowUpSerializer(done.followup, context=context).data,
@@ -2354,6 +2520,19 @@ class FollowUpViewSet(ReadRights, viewsets.ModelViewSet):
                 'is_converted': done.lead.is_converted, 'action': done.lead.action_id,
             },
         })
+
+    @action(detail=True, methods=['post'])
+    @transaction.atomic
+    def cancel(self, request, lead_pk=None, pk=None):
+        """Cancel a pending or missed follow-up. Body: {"reason": "..."} (required).
+        It stops reminding and stays in the history as cancelled, with who, when and why.
+        Only the follow-up's person cancels it (others take it over first)."""
+        from apps.lead.followup_cancel import cancel
+
+        followup = self.get_object()
+        check_owner(followup, request.user, 'cancel')
+        cancel(followup, user=request.user, reason=request.data.get('reason'))
+        return Response(self.get_serializer(followup).data)
 
     @action(detail=True, methods=['post'], url_path='take-over')
     @transaction.atomic
@@ -2391,6 +2570,9 @@ class FollowUpViewSet(ReadRights, viewsets.ModelViewSet):
         reminder = extra.get('reminder_at', data.get('reminder_at', followup.reminder_at))
         if reminder != followup.reminder_at:
             extra['reminder_sent'] = False
+        if data.get('status') == FollowUp.Status.CANCELLED and followup.status != FollowUp.Status.CANCELLED:
+            # Older screens cancel with a PATCH; POST .../cancel/ (with a reason) is the way now.
+            extra.update(cancelled_by=user, cancel_reason=(self.request.data.get('cancel_reason') or '').strip())
         record(serializer.save(updated_by=user, **extra), before, user)
 
     @transaction.atomic
@@ -2401,7 +2583,7 @@ class FollowUpViewSet(ReadRights, viewsets.ModelViewSet):
         instance.delete()
 
     def get_permissions(self):
-        if self.action in ('complete', 'take_over'):
+        if self.action in ('complete', 'take_over', 'cancel'):
             return [IsAuthenticated(), needs('lead.change_followup')()]
         if self.action in ['create', 'update', 'partial_update', 'destroy']:
             permission_classes = [IsAuthenticated, IsStaffOrHasPermission]

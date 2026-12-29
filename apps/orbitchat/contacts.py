@@ -8,7 +8,7 @@ label mentions "course".
 import re
 from dataclasses import dataclass
 
-from apps.lead.phones import MIN_DIGITS, phone_key
+from apps.lead.phones import MIN_DIGITS, local_number, phone_key
 
 PHONE_MAX = 20  # Lead.phone
 
@@ -77,8 +77,9 @@ def _answer(contact, word):
 
 
 def _phone(raw):
-    """The number as given, or '' when it has too few digits to be one."""
-    raw = (raw or '').strip()
+    """The number as given, or '' when it has too few digits to be one.
+    A Nepal number with 977 in front is saved as its 10-digit local number."""
+    raw = local_number((raw or '').strip())
     if len(phone_key(raw)) < MIN_DIGITS:
         return ''
     if len(raw) > PHONE_MAX:

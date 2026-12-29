@@ -26,7 +26,7 @@ The Details table in both emails is now:
 | Batch | Batch name, or "To be assigned" |
 | Mode | Batch mode, for example Physical |
 
-- **Class time and Starts on stay in every other email:** the enrollment received email, the invoice email and the payment emails.
+- **Class time stays in the other emails** (the enrollment received email and the invoice email). **Starts on was later removed from every student email** (requirement 16, see `frontend-requirements-unblocked.md`).
 - **The previews match the emails.** Settings › Email templates (`POST /api/emails/preview/` and `POST /api/emails/automatic/{kind}/test/`) and the Teams screen's Welcome preview (`POST /api/teams-licences/welcome-preview/`) leave out the same two rows. They return ready HTML, so there is nothing to change on screen.
 - The `{{starts_on}}` variable is still offered in the template editor for these two emails. An admin who types it into the words still gets the start date there. Only the table row is gone.
 

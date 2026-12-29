@@ -7,11 +7,16 @@ a counselor wrote). Nothing is stored for it. Emails the system sends on its
 own are left out: nobody did anything there.
 
 Each item: id, kind, at, title, detail, by, course, enrollment, enquiry,
-voice_note, call_recording, email, amount, duration_seconds, before, after.
+voice_note, call_recording, email, message, channel, automation_run, amount,
+duration_seconds, before, after.
 `kind` is one of KINDS, so the screen can show one kind at a time.
 call_recording is the call's id when the call has a recording (played at
 calls/{id}/recording/). email is the id of an email to the lead (shown at
-leads/{id}/emails/{email}/).
+leads/{id}/emails/{email}/). message is the id of an SMS or WhatsApp message
+(kind "message"; channel is 'sms' or 'whatsapp'; its title says "delivered" or
+"read" once the provider reports it). Kind "automation" is one automation run
+for the lead (apps.lead.automations): its title is the automation's name,
+detail what each step did, automation_run its id.
 """
 from datetime import datetime, time
 
@@ -22,14 +27,14 @@ from apps.global_config.permissions import OPEN
 from apps.invoices.models import Invoice
 from apps.lead import b2b_history, contacts
 from apps.lead.models import (
-    EnquiryStageChange, EnrollmentHistory, FollowUp, LeadActivity, LeadCall, LeadChange,
-    Expense, LeadDocument, Payment, ReminderLog, TrainingPayment, Visit, VoiceNote,
+    AutomationRun, EnquiryStageChange, EnrollmentHistory, FollowUp, LeadActivity, LeadCall, LeadChange,
+    Expense, LeadDocument, Message, Payment, ReminderLog, TrainingPayment, Visit, VoiceNote,
 )
 
 KINDS = [
     'lead', 'enquiry', 'call', 'note', 'follow_up', 'voice_note', 'enrollment', 'batch',
     'money', 'teams', 'reminder', 'document', 'email', 'contact', 'visit', 'training',
-    'task', 'otj',
+    'task', 'otj', 'message', 'automation',
 ]
 
 Action = EnrollmentHistory.Action
@@ -83,6 +88,10 @@ KIND_RIGHTS = {
     # OTJ: added to or removed from a partner's OTJ batch, fee changes, put in
     # or taken out of a course batch. Partner payments show as money.
     'otj': 'otj.view_otjmember',
+    # SMS and WhatsApp messages sent from the CRM (apps.lead.messaging).
+    'message': 'lead.view_lead',
+    # Settings › Automations run for the lead.
+    'automation': 'lead.view_lead',
 }
 assert set(KIND_RIGHTS) == set(KINDS)
 
@@ -99,6 +108,14 @@ EMAIL_TITLE = {
     EmailLog.Status.FAILED: 'Email not sent',
     EmailLog.Status.SKIPPED: 'Email not sent',
 }
+MESSAGE_TITLE = {
+    'queued': '{} waiting',
+    'sending': '{} sending',
+    'sent': '{} sent',
+    'failed': '{} not sent',
+    'cancelled': '{} cancelled',
+}
+DELIVERY_TITLE = {'delivered': '{} delivered', 'read': '{} read', 'failed': '{} not delivered'}
 INVOICE_TITLE = {Invoice.Type.ENROLLMENT: 'Fee invoice', Invoice.Type.PAYMENT: 'Receipt'}
 
 
@@ -124,6 +141,10 @@ def _item(kind, key, at, title, **extra):
         'voice_note': extra.pop('voice_note', None),
         'call_recording': extra.pop('call_recording', None),
         'email': extra.pop('email', None),
+        # An SMS or WhatsApp message: its id and 'sms' / 'whatsapp'.
+        'message': extra.pop('message', None),
+        'channel': extra.pop('channel', None),
+        'automation_run': extra.pop('automation_run', None),
         'amount': extra.pop('amount', None),
         'duration_seconds': extra.pop('duration_seconds', None),
         'before': extra.pop('before', None),
@@ -450,6 +471,19 @@ def lead_timeline(lead, user=None):
                 by=_name(c.changed_by),
             ))
             continue
+        if c.field == LeadChange.Field.NEXT_BATCH:
+            items.append(_item(
+                'lead', f'change-{c.pk}', c.created_at, f'Interested in {c.to_value}',
+                detail=_join(c.note, f'Was: {c.from_value}' if c.from_value else ''),
+                by=_name(c.changed_by),
+            ))
+            continue
+        if c.field == LeadChange.Field.COUNSELLING:
+            items.append(_item(
+                'lead', f'change-{c.pk}', c.created_at, 'Physical counselling',
+                detail=c.note, by=_name(c.changed_by),
+            ))
+            continue
         if c.field == LeadChange.Field.WORKSPACE:
             items.append(_item(
                 'lead', f'change-{c.pk}', c.created_at, f'Moved from {c.from_value} to {c.to_value}',
@@ -619,6 +653,23 @@ def lead_timeline(lead, user=None):
             'email', m.pk, m.created_at, EMAIL_TITLE.get(m.status, 'Email'),
             detail=_join(m.subject, f'To {m.to_email}' if m.to_email else '', m.error if m.status == 'failed' else ''),
             by=_name(m.created_by), email=m.pk,
+        ))
+
+    for m in Message.objects.filter(lead=lead).select_related('created_by'):
+        title = DELIVERY_TITLE.get(m.delivery) if m.status == 'sent' else None
+        source = m.get_source_display() if m.source != Message.Source.MANUAL else ''
+        items.append(_item(
+            'message', m.pk, m.created_at, (title or MESSAGE_TITLE.get(m.status, '{}')).format(m.get_channel_display()),
+            detail=_join(m.text[:200], f'To {m.to_phone}', source, m.error if m.status == 'failed' else ''),
+            by=_name(m.created_by), message=m.pk, channel=m.channel,
+        ))
+
+    from apps.lead.automations import describe
+
+    for run in AutomationRun.objects.filter(lead=lead).select_related('created_by'):
+        items.append(_item(
+            'automation', run.pk, run.created_at, f'Automation: {run.automation_name}',
+            detail=_join(run.reason, describe(run)), by=_name(run.created_by), automation_run=run.pk,
         ))
 
     items += _task_items(lead, user)

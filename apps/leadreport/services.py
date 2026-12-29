@@ -649,12 +649,18 @@ def _owing_enrollments(request):
         qs = qs.filter(lead__assigned_counselor__isnull=True)
     elif counselor and str(counselor).isdigit():
         qs = qs.filter(lead__assigned_counselor_id=int(counselor))
+    # Who chases the batch's dues (CourseBatch.dues_owner, requirement 9). 'none' = no one set.
+    owner = _query_param(request, 'dues_owner')
+    if owner == 'none':
+        qs = qs.filter(batch__dues_owner__isnull=True)
+    elif owner and str(owner).isdigit():
+        qs = qs.filter(batch__dues_owner_id=int(owner))
     qs = with_seat(qs)
     seat = _query_param(request, 'seat')
     if seat in SEAT_STATES:
         qs = filter_seat(qs, seat)
     return _ready_for_due_rows(qs.select_related(
-        'lead', 'lead__assigned_counselor', 'student', 'course', 'batch',
+        'lead', 'lead__assigned_counselor', 'student', 'course', 'batch', 'batch__dues_owner', 'current_batch',
     ))
 
 
@@ -670,6 +676,14 @@ def _who(enrollment):
         'course_name': enrollment.course.name,
         'batch': enrollment.batch_id,
         'batch_name': enrollment.batch.name if enrollment.batch else None,
+        # Where the student sits now, when it isn't the batch the money is on (moved batch).
+        'current_batch': enrollment.current_batch_id,
+        'current_batch_name': enrollment.current_batch.name if enrollment.current_batch_id else None,
+        'dues_owner': enrollment.batch.dues_owner_id if enrollment.batch else None,
+        'dues_owner_name': (
+            enrollment.batch.dues_owner.name if enrollment.batch and enrollment.batch.dues_owner_id else None
+        ),
+        'email': (student.email if student else None) or enrollment.lead.email,
         'counselor': counselor.id if counselor else None,
         'counselor_name': counselor.name if counselor else None,
         'seat_state': annotated_seat_state(enrollment),
@@ -700,12 +714,20 @@ def _owed_groups(results, key, name):
     return [{**g, 'owed': str(g['owed']), 'late': str(g['late'])} for g in rows]
 
 
+def _with_owner(groups, results):
+    """By-batch rows with the batch's dues owner (requirement 9)."""
+    owners = {r['batch']: (r['dues_owner'], r['dues_owner_name']) for r in results}
+    for g in groups:
+        g['dues_owner'], g['dues_owner_name'] = owners.get(g['batch'], (None, None))
+    return groups
+
+
 def who_owes_report(request):
     """Every student who owes money: how much, how much is late, and how late.
 
     Optional filters: course, batch (the money batch), counselor (an id, or
-    'none'), seat (seated, paused or none), late_only. by_counselor and by_batch
-    add the rows up.
+    'none'), dues_owner (an id, or 'none'), seat (seated, paused or none),
+    late_only. by_counselor and by_batch add the rows up.
     """
     today = timezone.localdate()
     late_only = _to_bool(_query_param(request, 'late_only'))
@@ -747,7 +769,7 @@ def who_owes_report(request):
             **{key: str(amount) for key, amount in buckets.items()},
         },
         'by_counselor': _owed_groups(results, 'counselor', 'counselor_name'),
-        'by_batch': _owed_groups(results, 'batch', 'batch_name'),
+        'by_batch': _with_owner(_owed_groups(results, 'batch', 'batch_name'), results),
         'results': [
             {
                 **r,
@@ -836,12 +858,14 @@ def _batch_row(batch, figures, closing):
         'coursebatch_id': batch.coursebatch_id,
         'batch_number': batch.batch_number,
         'name': batch.name,
+        'course': batch.course_id,
         'course_name': batch.course.name,
         'status': batch.status,
         'status_display': batch.get_status_display(),
         'start_date': batch.start_date.isoformat() if batch.start_date else None,
         'end_date': batch.end_date.isoformat() if batch.end_date else None,
         **figures_json(figures),
+        'margin': _margin(figures),
         'closed_at': closing.created_at.isoformat() if closing else None,
         'at_close': figures_json(close_figures(closing)) if closing else None,
     }
@@ -881,8 +905,40 @@ def batch_profit_report(request):
     closings = _last_closings(batches)
     return {
         'summary': {'batches': len(batches), **figures_json(total)},
+        'courses': _by_course(batches, figures),
         'results': [_batch_row(b, figures[b.pk], closings.get(b.pk)) for b in batches],
     }
+
+
+def _margin(figures):
+    """Profit as a share of the money collected, in percent (one decimal), or None."""
+    if not figures['collected']:
+        return None
+    return str(round(figures['profit'] * 100 / figures['collected'], 1))
+
+
+def _by_course(batches, figures):
+    """The batches' figures added up per course, for the course cards of the Batch profit
+    page (requirement 10: the same look as the Batches page). Courses in name order."""
+    courses = {}
+    for batch in batches:
+        row = courses.setdefault(batch.course_id, {
+            'course': batch.course_id, 'course_name': batch.course.name, 'batches': 0,
+            'by_status': {value: 0 for value in CourseBatch.Status.values}, 'figures': empty_figures(),
+        })
+        row['batches'] += 1
+        row['by_status'][batch.status] += 1
+        f = figures[batch.pk]
+        row['figures']['students'] += f['students']
+        for name in MONEY_FIELDS:
+            row['figures'][name] += f[name]
+    return [
+        {
+            'course': row['course'], 'course_name': row['course_name'], 'batches': row['batches'],
+            'by_status': row['by_status'], **figures_json(row['figures']), 'margin': _margin(row['figures']),
+        }
+        for row in sorted(courses.values(), key=lambda r: r['course_name'].lower())
+    ]
 
 
 def _last_closings(batches):

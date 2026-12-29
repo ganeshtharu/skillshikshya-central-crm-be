@@ -326,6 +326,15 @@ class BatchMoneyTests(BatchTestBase):
         self.assertEqual([r['name'] for r in data['results']], ['Python Dec', 'Python Nov'])
         nov = data['results'][1]
         self.assertEqual((nov['collected'], nov['costs'], nov['profit']), ('30000.00', '10000.00', '20000.00'))
+        self.assertEqual((nov['course'], nov['margin']), (self.batch.course_id, '66.7'))
+        # Per course, for the course cards (requirement 10).
+        [python] = data['courses']
+        self.assertEqual(
+            (python['course'], python['course_name'], python['batches'], python['collected'],
+             python['costs'], python['profit'], python['margin']),
+            (self.batch.course_id, self.batch.course.name, 2, '35000.00', '10000.00', '25000.00', '71.4'),
+        )
+        self.assertEqual(sum(python['by_status'].values()), 2)
 
         data = self.client.get('/api/reports/batch-profit/', {'status': 'running'}).data
         self.assertEqual([r['name'] for r in data['results']], ['Python Nov'])
@@ -648,7 +657,8 @@ class CloseChecklistTests(ClosingTestBase):
             f'{self.url}close/', {'reason': 'Over', 'close_anyway': True}, format='json',
         )
         self.assertEqual(closed.status_code, 200, closed.data)
-        self.assertEqual(closed.data, {'batch': self.batch.id, 'status': 'closed'})
+        self.assertEqual({k: v for k, v in closed.data.items() if k != 'certificates'},
+                         {'batch': self.batch.id, 'status': 'closed'})
 
     def test_close_check_is_open_to_anyone_who_can_see_the_batch(self):
         clerk = User.objects.create_user(email='clerk3@test.com', name='Clerk', password='pass')

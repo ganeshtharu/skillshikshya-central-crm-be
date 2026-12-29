@@ -5,7 +5,8 @@ from apps.lead.models import (
     LeadTag, Lead, LeadCourseInterest, Enrollment, Payment, Adjustment,
     EnrollmentHistory, LeadCall, LeadActivity, FollowUp, LeadDocument, Notification, Placement,
     PaymentPlan, Installment, ReminderConfig, ReminderLog, TeamsAccount, TeamsLicence, PaymentAccount,
-    EnquiryStageChange, VoiceNote, LeadChange, OnlinePayment,
+    EnquiryStageChange, VoiceNote, LeadChange, OnlinePayment, Message, MessageBatch,
+    MessageEvent, MessageTemplate, Automation, AutomationRun,
 )
 
 
@@ -200,3 +201,48 @@ class VoiceNoteAdmin(ReadOnlyAdmin):
 class LeadChangeAdmin(ReadOnlyAdmin):
     list_display = ['lead', 'field', 'from_value', 'to_value', 'changed_by', 'created_at']
     list_filter = ['field']
+
+
+@admin.register(MessageBatch)
+class MessageBatchAdmin(admin.ModelAdmin):
+    list_display = ['id', 'channel', 'status', 'gap_min', 'gap_max', 'created_by', 'created_at', 'finished_at']
+    list_filter = ['channel', 'status']
+
+
+@admin.register(Message)
+class MessageAdmin(admin.ModelAdmin):
+    list_display = [
+        'id', 'channel', 'status', 'source', 'delivery', 'to_phone', 'lead', 'batch', 'created_by', 'created_at',
+        'sent_at',
+    ]
+    list_filter = ['channel', 'status', 'source', 'delivery']
+    search_fields = ['to_phone', 'text', 'provider_id']
+    raw_id_fields = ['lead', 'batch']
+
+
+@admin.register(MessageEvent)
+class MessageEventAdmin(ReadOnlyAdmin):
+    # Delivery reports as the providers sent them (apps.lead.message_reports).
+    list_display = ['id', 'channel', 'state', 'provider_id', 'message', 'created_at']
+    list_filter = ['channel', 'state']
+    search_fields = ['provider_id']
+
+
+@admin.register(MessageTemplate)
+class MessageTemplateAdmin(admin.ModelAdmin):
+    list_display = ['name', 'channel', 'use_count', 'updated_at']
+    list_filter = ['channel']
+    search_fields = ['name', 'text']
+
+
+@admin.register(Automation)
+class AutomationAdmin(admin.ModelAdmin):
+    list_display = ['name', 'trigger', 'action', 'status', 'is_active', 'position']
+    list_filter = ['trigger', 'is_active']
+
+
+@admin.register(AutomationRun)
+class AutomationRunAdmin(ReadOnlyAdmin):
+    list_display = ['id', 'automation_name', 'reason', 'lead', 'call', 'followup', 'created_by', 'created_at']
+    search_fields = ['automation_name']
+    raw_id_fields = ['lead', 'call', 'followup']

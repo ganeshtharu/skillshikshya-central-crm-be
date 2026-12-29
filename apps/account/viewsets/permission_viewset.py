@@ -12,7 +12,8 @@ class PermissionViewSet(ReadRights, mixins.ListModelMixin, viewsets.GenericViewS
     read_perm = STAFF
     # The rights the role screen offers. Roles themselves are admin-only, so
     # rights on roles and permissions would do nothing and are left out.
-    # Of certificates only Issue early and Delete: giving and cancelling them use the enrollment rights.
+    # Of certificates only Issue early, Choose Google Chat notices and Delete: giving and
+    # cancelling them use the enrollment rights. Certificate templates have all four rights.
     queryset = Permission.objects.select_related('content_type').filter(Q(content_type__model__in=[
         'user',
         'course',
@@ -28,7 +29,14 @@ class PermissionViewSet(ReadRights, mixins.ListModelMixin, viewsets.GenericViewS
         'mentor', 'visit', 'training', 'expense',
         # OTJ (apps.otj): partners, their batches, members and partner payments.
         'partner', 'otjbatch', 'otjmember', 'otjpayment',
-    ]) | Q(content_type__app_label='course', codename__in=['issue_early', 'delete_certificate']) | Q(
+        # Saved SMS / WhatsApp texts, and Settings › Automations.
+        'messagetemplate', 'automation',
+        # Certificate designs (apps.course CertificateTemplate).
+        'certificatetemplate',
+    ]) | Q(
+        # Sending SMS and WhatsApp (apps.lead.messaging); the other message rights do nothing.
+        content_type__app_label='lead', codename__in=['send_sms', 'send_whatsapp'],
+    ) | Q(content_type__app_label='course', codename__in=['issue_early', 'choose_chat_notices', 'delete_certificate']) | Q(
         # Bucket list: anyone works their own tasks; these see or change everyone's.
         content_type__app_label='tasks', codename__in=['view_all_tasks', 'change_all_tasks'],
     )).exclude(

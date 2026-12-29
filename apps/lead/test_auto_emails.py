@@ -268,6 +268,9 @@ class TeamsEmailRowsTests(TestCase):
             self.assertNotIn('Class time', html, kind)
             self.assertNotIn('Starts on', html, kind)
             self.assertIn('Batch', html, kind)
+        for kind in (EmailLog.Kind.ENROLLMENT_CONFIRMED, EmailLog.Kind.ENROLLMENT_PENDING):
+            _, html, _ = sample_email(kind)
+            self.assertIn('Class time', html, kind)
+            self.assertNotIn('Starts on', html, kind)
         _, html, _ = sample_email(EmailLog.Kind.ENROLLMENT_CONFIRMED)
-        self.assertIn('Class time', html)
         self.assertIn('https://skillshikshya.com/terms-of-service', html)

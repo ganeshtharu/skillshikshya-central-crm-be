@@ -1,9 +1,28 @@
+from django.contrib.auth import get_user_model
 from decimal import Decimal
 
 from django.utils import timezone
 from rest_framework import serializers
 
-from apps.course.models import Certificate, Batch, BatchClosing, BatchCost, BatchShift, Course, CourseBatch, CourseCategory
+from apps.course.models import (
+    CHAT_TRIGGER_CHOICES, Batch, BatchClosing, BatchCost, BatchShift, Certificate, CertificateTemplate, Course,
+    CourseBatch, CourseCategory,
+)
+
+
+def chat_triggers_field():
+    """The Google Chat notices a certificate posts: any of save, send,
+    save_and_send, save_for_future. Left out keeps them all on; [] turns them
+    all off. Choosing needs course.choose_chat_notices (or admin)."""
+    return serializers.ListField(
+        child=serializers.ChoiceField(choices=CHAT_TRIGGER_CHOICES), required=False, allow_empty=True,
+        max_length=len(CHAT_TRIGGER_CHOICES),
+    )
+
+
+def template_field():
+    """A certificate template id; left out or null: the course's template, else the default, else built-in."""
+    return serializers.IntegerField(required=False, allow_null=True, default=None)
 
 
 class CourseSerializer(serializers.ModelSerializer):
@@ -116,6 +135,7 @@ class CertificateSerializer(serializers.ModelSerializer):
     verify_link = serializers.SerializerMethodField()
     # Dated after the day it was given (early_reason says why).
     issued_early = serializers.BooleanField(read_only=True)
+    template_name = serializers.CharField(source='template.name', read_only=True, default=None)
 
     class Meta:
         model = Certificate
@@ -124,6 +144,7 @@ class CertificateSerializer(serializers.ModelSerializer):
             'student_name', 'course_name', 'batch_name', 'start_date', 'completed_on',
             'issued_at', 'issued_by_name', 'cancelled_at', 'cancelled_by_name', 'cancel_reason', 'verify_link',
             'email_sent_at', 'email_attempts', 'issued_early', 'early_reason', 'left_early_noticed_at',
+            'template', 'template_name', 'chat_triggers',
         ]
         read_only_fields = fields
 
@@ -165,10 +186,13 @@ class CourseBatchSerializer(serializers.ModelSerializer):
         queryset=Batch.objects.all(), many=True, write_only=True, required=False,
     )
 
+    dues_owner_name = serializers.CharField(source='dues_owner.name', read_only=True, default=None)
+
     class Meta:
         model = CourseBatch
         exclude = ['branch']
-        read_only_fields = ['coursebatch_id', 'created_at', 'updated_at', 'created_by']
+        # dues_owner is set with POST .../dues-owner/.
+        read_only_fields = ['coursebatch_id', 'created_at', 'updated_at', 'created_by', 'dues_owner']
 
     # The list view annotates these counts in one query; a single batch
     # (create, update) counts them here.
@@ -308,9 +332,102 @@ class AddCostSerializer(serializers.Serializer):
         return attrs
 
 
+# Certificates given when a batch or shift is marked complete (requirement 14):
+# true "Save and send" emails them, false "Save only" just saves them, left out
+# (null) follows the workspace's automatic Certificate email switch.
+SEND_HELP = 'true: Save and send; false: Save only; null: the automatic email switch.'
+
+
 class CloseSerializer(serializers.Serializer):
     reason = serializers.CharField()
     close_anyway = serializers.BooleanField(required=False, default=False)
+    send = serializers.BooleanField(required=False, allow_null=True, default=None, help_text=SEND_HELP)
+    template = template_field()
+    chat_triggers = chat_triggers_field()
+
+
+class DuesOwnerSerializer(serializers.Serializer):
+    """Who chases the batch's dues; null clears it."""
+
+    user = serializers.PrimaryKeyRelatedField(
+        queryset=get_user_model().objects.filter(is_active=True), allow_null=True,
+    )
+
+
+class CompleteShiftSerializer(serializers.Serializer):
+    reason = serializers.CharField()
+    send = serializers.BooleanField(required=False, allow_null=True, default=None, help_text=SEND_HELP)
+    template = template_field()
+    chat_triggers = chat_triggers_field()
+
+
+class ChatTriggersSerializer(serializers.Serializer):
+    """Change which Google Chat notices a given certificate still posts."""
+
+    chat_triggers = serializers.ListField(
+        child=serializers.ChoiceField(choices=CHAT_TRIGGER_CHOICES), allow_empty=True,
+        max_length=len(CHAT_TRIGGER_CHOICES),
+    )
+
+
+class CertificateTemplateSerializer(serializers.ModelSerializer):
+    """A certificate design: HTML with {{tokens}} (apps.course.certificate_templates)."""
+
+    courses = serializers.PrimaryKeyRelatedField(many=True, required=False, queryset=Course.objects.all())
+    course_names = serializers.SerializerMethodField()
+    certificates_count = serializers.IntegerField(read_only=True, default=0)
+    unknown_tokens = serializers.SerializerMethodField()
+    created_by_name = serializers.CharField(source='created_by.name', read_only=True, default=None)
+    updated_by_name = serializers.CharField(source='updated_by.name', read_only=True, default=None)
+
+    class Meta:
+        model = CertificateTemplate
+        fields = [
+            'id', 'name', 'html', 'page_size', 'courses', 'course_names', 'is_default', 'is_active',
+            'certificates_count',
+            'unknown_tokens', 'created_by_name', 'updated_by_name', 'created_at', 'updated_at',
+        ]
+        read_only_fields = ['created_at', 'updated_at']
+
+    def get_course_names(self, template):
+        return [c.name for c in template.courses.all()]
+
+    def get_unknown_tokens(self, template):
+        from apps.course.certificate_templates import unknown_tokens
+
+        return unknown_tokens(template.html)
+
+    def validate_name(self, value):
+        value = ' '.join(value.split())
+        if not value:
+            raise serializers.ValidationError('Give the template a name.')
+        taken = CertificateTemplate.objects.filter(name__iexact=value)
+        if self.instance is not None:
+            taken = taken.exclude(pk=self.instance.pk)
+        if taken.exists():
+            raise serializers.ValidationError('A certificate template with this name already exists.')
+        return value
+
+    def validate_html(self, value):
+        if not value.strip():
+            raise serializers.ValidationError('Paste the certificate HTML.')
+        if len(value) > 500_000:
+            raise serializers.ValidationError('At most 500,000 characters.')
+        return value
+
+    def validate(self, attrs):
+        is_default = attrs.get('is_default', getattr(self.instance, 'is_default', False))
+        is_active = attrs.get('is_active', getattr(self.instance, 'is_active', True))
+        if is_default and not is_active:
+            raise serializers.ValidationError({'is_active': 'The default template must stay on.'})
+        return attrs
+
+
+class TemplatePreviewSerializer(serializers.Serializer):
+    html = serializers.CharField(max_length=500_000)
+    page_size = serializers.ChoiceField(
+        choices=CertificateTemplate.PageSize.choices, default=CertificateTemplate.PageSize.A4_PORTRAIT,
+    )
 
 
 class BatchClosingSerializer(serializers.ModelSerializer):
