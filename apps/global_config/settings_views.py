@@ -1,5 +1,5 @@
-"""Settings page: Cloud storage (R2), Email (SMTP), TidyCal, Fonepay, Organisation, Lead exports and
-Certificate. Admins only.
+"""Settings page: Cloud storage (R2), Email (SMTP), TidyCal, Fonepay, Organisation, Lead exports,
+Certificate and SMS and WhatsApp. Admins only.
 
 GET shows the values in use now (saved on this page, else from .env). Secrets
 are never sent back, only whether one is set. PUT saves the whole form; a blank
@@ -16,15 +16,17 @@ from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 
 from apps.global_config.integrations import (
-    email_config, r2_config, run_r2_test, send_test_email,
+    email_config, r2_config, run_r2_test, send_test_email, sms_config, whatsapp_config,
 )
 from apps.global_config.fonepay import fonepay_config, return_url
 from apps.global_config.models import (
-    CertificateSettings, EmailSettings, FonepaySettings, LeadExportSettings, OrganisationSettings, StorageSettings, TidyCalSettings,
+    CertificateSettings, EmailSettings, FonepaySettings, LeadExportSettings, MessagingSettings, OrganisationSettings,
+    StorageSettings, TidyCalSettings,
 )
 from apps.global_config.serializers.saved_settings import (
-    EmailSettingsSerializer, EmailTestSerializer, FonepaySettingsSerializer, OrganisationSettingsSerializer,
-    StorageSettingsSerializer, StorageTestSerializer, TidyCalSettingsSerializer,
+    EmailSettingsSerializer, EmailTestSerializer, FonepaySettingsSerializer, MessagingSettingsSerializer,
+    MessagingTestSerializer, OrganisationSettingsSerializer, StorageSettingsSerializer, StorageTestSerializer,
+    TidyCalSettingsSerializer,
 )
 from apps.global_config.tidycal import (
     TidyCalError, account, run_tidycal_test, teams, tidycal_config, tidycal_delete, tidycal_post,
@@ -515,3 +517,112 @@ def fonepay_settings(request):
     row.updated_by = request.user
     row.save()
     return Response(_fonepay_payload())
+
+
+# SMS and WhatsApp ------------------------------------------------------------
+
+# Form key -> MessagingSettings field, per channel (the API key is handled apart).
+MESSAGING_FIELDS = {
+    'sms': {'endpoint': 'sms_endpoint', 'nt_sender_id': 'nt_sender_id', 'ncell_sender_id': 'ncell_sender_id'},
+    'whatsapp': {'endpoint': 'whatsapp_endpoint', 'delay_ms': 'whatsapp_delay_ms'},
+}
+TEST_TEXT = 'This is a test message from the CRM Settings page, sent by {name}.'
+
+
+def _field(saved, in_use, source):
+    return {'saved': saved, 'in_use': in_use, 'source': source}
+
+
+def _key(saved_key, cfg):
+    # Never the key itself: whether one is saved on the page, and whether one is in use.
+    return {'saved': bool(saved_key), 'set': bool(cfg.api_key), 'source': cfg.sources['api_key']}
+
+
+def _messaging_payload():
+    row = MessagingSettings.load() or MessagingSettings()
+    sms, wa = sms_config(row), whatsapp_config(row)
+    return {
+        'sms': {
+            'ready': sms.ready,
+            'source': sms.source,
+            'endpoint': _field(row.sms_endpoint, sms.endpoint, sms.sources['endpoint']),
+            'api_key': _key(row.sms_api_key, sms),
+            'nt_sender_id': _field(row.nt_sender_id, sms.nt_sender_id, sms.sources['nt_sender_id']),
+            'ncell_sender_id': _field(row.ncell_sender_id, sms.ncell_sender_id, sms.sources['ncell_sender_id']),
+        },
+        'whatsapp': {
+            'ready': wa.ready,
+            'source': wa.source,
+            'endpoint': _field(row.whatsapp_endpoint, wa.endpoint, wa.sources['endpoint']),
+            'api_key': _key(row.whatsapp_api_key, wa),
+            'delay_ms': _field(row.whatsapp_delay_ms, wa.delay_ms, wa.sources['delay_ms']),
+        },
+        **_saved_meta(MessagingSettings),
+    }
+
+
+def _apply_messaging(row, data):
+    """Put the form's sections on the row (not saved). Keys left out keep their value."""
+    for channel, fields in MESSAGING_FIELDS.items():
+        section = data.get(channel)
+        if not section:
+            continue
+        for key, attr in fields.items():
+            if key in section:
+                setattr(row, attr, section[key])
+        if section.get('api_key'):
+            setattr(row, f'{channel}_api_key', section['api_key'])
+        elif section.get('api_key_clear'):
+            setattr(row, f'{channel}_api_key', '')
+    return row
+
+
+@api_view(['GET', 'PUT'])
+@permission_classes([IsAdminUser])
+def messaging_settings(request):
+    """Easy Service (SMS) and Branding Beam (WhatsApp) accounts, for the whole CRM.
+    A value left blank uses the server's .env one. See docs/frontend-messaging-settings.md."""
+    if request.method == 'GET':
+        return Response(_messaging_payload())
+    serializer = MessagingSettingsSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    row = _apply_messaging(MessagingSettings.load() or MessagingSettings(), serializer.validated_data)
+    row.updated_by = request.user
+    row.save()
+    logger.info('SMS and WhatsApp settings saved by user %s', request.user.pk)
+    return Response(_messaging_payload())
+
+
+@api_view(['POST'])
+@permission_classes([IsAdminUser])
+def test_messaging(request):
+    """Send one real message to `to`, with the form as typed (not saved) over the
+    values in use. Answers 200 with ok true/false, like the other Test buttons."""
+    import time
+
+    from apps.lead import messaging
+
+    serializer = MessagingTestSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+    channel = data['channel']
+    row = _apply_messaging(MessagingSettings.load() or MessagingSettings(), data)
+    cfg = sms_config(row) if channel == 'sms' else whatsapp_config(row)
+    if not cfg.ready:
+        return Response({'detail': 'Fill in the endpoint and the API key.'}, status=status.HTTP_400_BAD_REQUEST)
+    to = (messaging.sms_number if channel == 'sms' else messaging.whatsapp_number)(data['to'])
+    if not to:
+        words = 'a 10-digit Nepal mobile number' if channel == 'sms' else 'a mobile number (+country code if not Nepal)'
+        return Response({'to': [f'Enter {words}.']}, status=status.HTTP_400_BAD_REQUEST)
+    text = (data.get('text') or '').strip() or TEST_TEXT.format(name=_person(request.user) or 'an admin')
+    send = messaging.send_sms if channel == 'sms' else messaging.send_whatsapp
+    started = time.monotonic()
+    try:
+        answer = send(to, text, cfg)
+        details = messaging.reply_details(channel, answer, to)
+    except messaging.SendError as exc:
+        ms = int((time.monotonic() - started) * 1000)
+        return Response({'ok': False, 'ms': ms, 'error': str(exc), 'provider_id': '', 'parts': None, 'cost': None})
+    ms = int((time.monotonic() - started) * 1000)
+    logger.info('Test %s sent by user %s', channel, request.user.pk)
+    return Response({'ok': True, 'ms': ms, 'error': None, **details})

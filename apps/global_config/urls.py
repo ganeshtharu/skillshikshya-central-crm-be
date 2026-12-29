@@ -1,8 +1,8 @@
 from django.urls import path
 
 from apps.global_config.settings_views import (
-    certificate_settings, email_settings, fonepay_settings, lead_export_settings, organisation_settings, storage_settings, test_email, test_storage,
-    test_tidycal, tidycal_live_updates, tidycal_settings,
+    certificate_settings, email_settings, fonepay_settings, lead_export_settings, messaging_settings, organisation_settings,
+    storage_settings, test_email, test_messaging, test_storage, test_tidycal, tidycal_live_updates, tidycal_settings,
 )
 
 urlpatterns = [
@@ -17,4 +17,6 @@ urlpatterns = [
     path('settings/organisation/', organisation_settings, name='settings-organisation'),
     path('settings/lead-exports/', lead_export_settings, name='settings-lead-exports'),
     path('settings/certificate/', certificate_settings, name='settings-certificate'),
+    path('settings/messaging/', messaging_settings, name='settings-messaging'),
+    path('settings/messaging/test/', test_messaging, name='settings-messaging-test'),
 ]

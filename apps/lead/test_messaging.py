@@ -9,7 +9,7 @@ from unittest import mock
 
 import requests
 from django.contrib.auth.models import Permission
-from django.test import SimpleTestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from apps.account.models import User
@@ -52,7 +52,7 @@ class NumberAndTextTests(SimpleTestCase):
 
 
 @override_settings(**PROVIDERS)
-class ProviderTests(SimpleTestCase):
+class ProviderTests(TestCase):  # sending reads Settings › SMS and WhatsApp from the database
     @mock.patch('apps.lead.messaging.requests.post', return_value=reply())
     def test_sms_request_is_the_easy_service_one(self, post):
         messaging.send_sms('9800000001', 'Hello, Test')

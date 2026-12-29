@@ -38,7 +38,7 @@ GET /api/messages/channels/
 }
 ```
 
-- `ready`: the server is set up for this channel. When false, **hide** the channel's buttons.
+- `ready`: the channel is set up: it has an endpoint and an API key, saved by an admin on Settings › SMS and WhatsApp or else from the server's `.env` (see `frontend-messaging-settings.md`). When false, **hide** the channel's buttons.
 - `can_send`: the user has the right: `lead.send_sms` or `lead.send_whatsapp`. Staff have every right. When false, hide the buttons too, or show them disabled with the tooltip "You don't have the right to send SMS".
 - `delivery_reports`: true when the server accepts delivery reports from the providers (§9). When false, don't show "Delivered" / "Read" columns at all.
 - Call it once after sign-in (or with the user's rights) and cache it, e.g. a `useMessageChannels()` hook with a long stale time.

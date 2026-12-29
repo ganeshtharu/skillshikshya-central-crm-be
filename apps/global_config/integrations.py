@@ -1,7 +1,8 @@
 """Which R2 and SMTP values are in use, and the checks behind the Test buttons.
 
 r2_config() / email_config() return the saved Settings page values when the
-page was saved, else the server's .env values. Everything that talks to R2 or
+page was saved, else the server's .env values. sms_config() / whatsapp_config()
+do the same field by field: each value the page leaves blank comes from .env. Everything that talks to R2 or
 sends email goes through these, so a change on the page applies at once,
 in the web app and in the Celery worker, with no restart.
 """
@@ -10,7 +11,7 @@ import socket
 import ssl
 import time
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from email.utils import parseaddr
 
 import boto3
@@ -22,7 +23,7 @@ from django.conf import settings
 from django.core.mail import EmailMessage, get_connection
 from django.utils import timezone
 
-from apps.global_config.models import EmailSettings, StorageSettings, uses_env_fallback
+from apps.global_config.models import EmailSettings, MessagingSettings, StorageSettings, uses_env_fallback
 from apps.workspace.context import default_workspace_id
 
 SMTP_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
@@ -289,3 +290,97 @@ def send_test_email(cfg, to, *, sent_by):
 def valid_from_address(value):
     name, address = parseaddr(value or '')
     return bool(address and '@' in address and '.' in address.rsplit('@', 1)[-1])
+
+
+# ------------------------------------------------------- SMS and WhatsApp
+
+SAVED, SERVER, NONE = 'saved', 'server', 'none'
+
+
+@dataclass(frozen=True)
+class SmsConfig:
+    """Easy Service. sources: where each value came from ('saved', 'server' or 'none')."""
+
+    endpoint: str = ''
+    api_key: str = ''
+    nt_sender_id: str = ''
+    ncell_sender_id: str = ''
+    sources: dict = field(default_factory=dict, compare=False)
+
+    @property
+    def ready(self):
+        return bool(self.endpoint and self.api_key)
+
+    @property
+    def source(self):
+        return _overall(self.sources)
+
+
+@dataclass(frozen=True)
+class WhatsAppConfig:
+    """Branding Beam. sources: where each value came from ('saved', 'server' or 'none')."""
+
+    endpoint: str = ''
+    api_key: str = ''
+    delay_ms: int = 1500
+    sources: dict = field(default_factory=dict, compare=False)
+
+    @property
+    def ready(self):
+        return bool(self.endpoint and self.api_key)
+
+    @property
+    def source(self):
+        return _overall(self.sources)
+
+
+def _overall(sources):
+    """'saved' when anything is saved on the page, else 'server' when .env has
+    anything, else 'none'."""
+    values = set(sources.values())
+    if SAVED in values:
+        return SAVED
+    return SERVER if SERVER in values else NONE
+
+
+def _pick(saved_value, env_value):
+    """(value, source): the saved value, else the .env one."""
+    if saved_value:
+        return saved_value, SAVED
+    if env_value:
+        return env_value, SERVER
+    return '', NONE
+
+
+def _build(cls, picks, **extra):
+    values = {name: value for name, (value, _) in picks.items()}
+    sources = {name: source for name, (_, source) in picks.items()}
+    for name, (value, source) in extra.items():
+        values[name] = value
+        sources[name] = source
+    return cls(**values, sources=sources)
+
+
+def sms_config(saved=None):
+    """The Easy Service values in use. Pass `saved` (a MessagingSettings row,
+    maybe unsaved) to use it instead of the stored one."""
+    saved = saved if saved is not None else (MessagingSettings.load() or MessagingSettings())
+    return _build(SmsConfig, {
+        'endpoint': _pick(saved.sms_endpoint, settings.EASY_SERVICE_SMS_ENDPOINT),
+        'api_key': _pick(saved.sms_api_key, settings.EASY_SERVICE_SMS_X_API_KEY),
+        'nt_sender_id': _pick(saved.nt_sender_id, settings.NT_SENDER_ID),
+        'ncell_sender_id': _pick(saved.ncell_sender_id, settings.NCELL_SENDER_ID),
+    })
+
+
+def whatsapp_config(saved=None):
+    """The Branding Beam values in use. Pass `saved` as for sms_config."""
+    saved = saved if saved is not None else (MessagingSettings.load() or MessagingSettings())
+    if saved.whatsapp_delay_ms is not None:
+        delay = (saved.whatsapp_delay_ms, SAVED)
+    else:
+        delay = (settings.BRANDING_BEAM_DELAY_MS, SERVER)
+    return _build(WhatsAppConfig, {
+        'endpoint': _pick(saved.whatsapp_endpoint, settings.BRANDING_BEAM_ENDPOINT),
+        'api_key': _pick(saved.whatsapp_api_key, settings.BRANDING_BEAM_X_API_KEY),
+    }, delay_ms=delay)

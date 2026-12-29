@@ -140,3 +140,86 @@ class FonepaySettingsSerializer(serializers.Serializer):
         if not value or any(c.isspace() or c == ',' for c in value):
             raise serializers.ValidationError('Enter the merchant code from Fonepay.')
         return value
+
+
+# SMS and WhatsApp ------------------------------------------------------------
+# Each key left out keeps what is saved. A blank endpoint or sender ID (or a null
+# delay) is saved as blank, so the server's .env value is used. A blank API key
+# keeps the saved one; api_key_clear: true removes it (then .env's is used).
+
+SENDER_ID = re.compile(r'^[A-Za-z0-9 _.\-]+$')
+DELAY_LIMIT_MS = 60000
+
+
+def _endpoint():
+    return serializers.URLField(max_length=300, required=False, allow_blank=True)
+
+
+def _api_key():
+    return serializers.CharField(max_length=512, required=False, allow_blank=True, write_only=True)
+
+
+class _KeyForm(serializers.Serializer):
+    def validate_endpoint(self, value):
+        value = value.strip()
+        if value and not value.lower().startswith('https://'):
+            raise serializers.ValidationError('Use an https:// link.')
+        return value
+
+    def validate_api_key(self, value):
+        value = value.strip()
+        if any(ch.isspace() for ch in value):
+            raise serializers.ValidationError("An API key can't have spaces in it.")
+        return value
+
+    def validate(self, attrs):
+        if attrs.get('api_key') and attrs.get('api_key_clear'):
+            raise serializers.ValidationError({'api_key_clear': ['Enter a new key or remove the saved one, not both.']})
+        return attrs
+
+
+class SmsSettingsSerializer(_KeyForm):
+    endpoint = _endpoint()
+    api_key = _api_key()
+    api_key_clear = serializers.BooleanField(required=False, default=False)
+    nt_sender_id = serializers.CharField(max_length=30, required=False, allow_blank=True)
+    ncell_sender_id = serializers.CharField(max_length=30, required=False, allow_blank=True)
+
+    def _sender_id(self, value):
+        value = value.strip()
+        if value and not SENDER_ID.match(value):
+            raise serializers.ValidationError('Use letters, numbers, spaces, dots, hyphens and underscores.')
+        return value
+
+    def validate_nt_sender_id(self, value):
+        return self._sender_id(value)
+
+    def validate_ncell_sender_id(self, value):
+        return self._sender_id(value)
+
+
+class WhatsAppSettingsSerializer(_KeyForm):
+    endpoint = _endpoint()
+    api_key = _api_key()
+    api_key_clear = serializers.BooleanField(required=False, default=False)
+    delay_ms = serializers.IntegerField(min_value=0, max_value=DELAY_LIMIT_MS, required=False, allow_null=True)
+
+
+class MessagingSettingsSerializer(serializers.Serializer):
+    sms = SmsSettingsSerializer(required=False)
+    whatsapp = WhatsAppSettingsSerializer(required=False)
+
+    def validate(self, attrs):
+        if not attrs.get('sms') and not attrs.get('whatsapp'):
+            raise serializers.ValidationError('Send the sms or whatsapp settings to save.')
+        return attrs
+
+
+class MessagingTestSerializer(serializers.Serializer):
+    """Send one real message with the form as typed (not saved) to `to`."""
+
+    channel = serializers.ChoiceField(choices=['sms', 'whatsapp'])
+    to = serializers.CharField(max_length=30)
+    text = serializers.CharField(max_length=1000, required=False, allow_blank=True)
+    sms = SmsSettingsSerializer(required=False)
+    whatsapp = WhatsAppSettingsSerializer(required=False)

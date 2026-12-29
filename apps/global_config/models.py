@@ -224,6 +224,46 @@ class CertificateSettings(SavedSettings):
         self.chat_webhook_encrypted = encrypt(value) if value else ''
 
 
+class MessagingSettings(SavedSettings):
+    """SMS (Easy Service) and WhatsApp (Branding Beam) accounts, for the whole CRM.
+
+    Every field is optional: one left blank (or, for the delay, null) uses the
+    server's .env value instead (apps.global_config.integrations.sms_config /
+    whatsapp_config). The API keys are kept encrypted: the server has to read
+    them back to send, so they can't be hashed.
+    """
+
+    sms_endpoint = models.URLField(max_length=300, blank=True)
+    sms_api_key_encrypted = models.TextField(blank=True)
+    nt_sender_id = models.CharField(max_length=30, blank=True)
+    ncell_sender_id = models.CharField(max_length=30, blank=True)
+    whatsapp_endpoint = models.URLField(max_length=300, blank=True)
+    whatsapp_api_key_encrypted = models.TextField(blank=True)
+    # Branding Beam's own "typing" pause before each message, in milliseconds.
+    whatsapp_delay_ms = models.PositiveIntegerField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'global_messaging_settings'
+        verbose_name = 'SMS and WhatsApp settings'
+        verbose_name_plural = 'SMS and WhatsApp settings'
+
+    @property
+    def sms_api_key(self):
+        return decrypt(self.sms_api_key_encrypted)
+
+    @sms_api_key.setter
+    def sms_api_key(self, value):
+        self.sms_api_key_encrypted = encrypt(value) if value else ''
+
+    @property
+    def whatsapp_api_key(self):
+        return decrypt(self.whatsapp_api_key_encrypted)
+
+    @whatsapp_api_key.setter
+    def whatsapp_api_key(self, value):
+        self.whatsapp_api_key_encrypted = encrypt(value) if value else ''
+
+
 class LeadExportSettings(SavedSettings):
     """Leads exports: whether admins get an email after each one."""
 

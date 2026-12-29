@@ -311,7 +311,9 @@ CERTIFICATE_CHAT_WEBHOOK_URL = os.environ.get('CERTIFICATE_CHAT_WEBHOOK_URL', ''
 ORBITCHAT_API_URL = os.environ.get('ORBITCHAT_API_URL') or 'https://workspace.orbitchat.ai'
 
 # SMS (Easy Service) and WhatsApp (Branding Beam): see apps/lead/messaging.py.
-# A channel with no endpoint or key is "not set up": nothing is sent on it.
+# Admins can save these on Settings › SMS and WhatsApp; each value left blank
+# there uses the one here. A channel with no endpoint or key is "not set up":
+# nothing is sent on it.
 EASY_SERVICE_SMS_ENDPOINT = os.environ.get('EASY_SERVICE_SMS_ENDPOINT', '')
 EASY_SERVICE_SMS_X_API_KEY = os.environ.get('EASY_SERVICE_SMS_X_API_KEY', '')
 # Sender names approved with Nepal Telecom and Ncell.
