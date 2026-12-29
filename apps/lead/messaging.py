@@ -12,9 +12,11 @@ task sends one message, then schedules itself again after the pause; a pause
 is at most GAP_LIMIT seconds, never a long countdown. If the worker restarts
 mid-send, resume_stalled (every 5 minutes) carries on.
 
-The provider settings come from .env (see skillshikshyacrm/settings.py). A
-channel without its endpoint or key is "not set up": the screens hide it and
-nothing is sent on it.
+The provider settings are saved by an admin on Settings › SMS and WhatsApp
+(apps.global_config.models.MessagingSettings); each value left blank there comes
+from .env (see skillshikshyacrm/settings.py). They are read on every send, so a
+change applies at once, with no restart. A channel without its endpoint or key
+is "not set up": the screens hide it and nothing is sent on it.
 
 Each message keeps where it came from (source): sent by hand, a bulk send, an
 automation (apps.lead.automations) or a payment reminder (apps.lead.reminders).
@@ -33,6 +35,7 @@ from django.db import transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
+from apps.global_config.integrations import sms_config, whatsapp_config
 from apps.lead.lead_mail import BULK_LIMIT, BY_KEY, fill, used_keys, values_for
 from apps.lead.models import Message, MessageBatch, ReminderLog
 
@@ -72,9 +75,7 @@ class SendError(Exception):
 
 def ready(channel):
     """True when the server has what it needs to send on this channel."""
-    if channel == SMS:
-        return bool(settings.EASY_SERVICE_SMS_ENDPOINT and settings.EASY_SERVICE_SMS_X_API_KEY)
-    return bool(settings.BRANDING_BEAM_ENDPOINT and settings.BRANDING_BEAM_X_API_KEY)
+    return (sms_config() if channel == SMS else whatsapp_config()).ready
 
 
 # Numbers ------------------------------------------------------------------------
@@ -215,22 +216,26 @@ def _post(url, key, payload):
     return data
 
 
-def send_sms(to, text):
-    """One SMS through Easy Service. `to` is a 10-digit Nepal mobile number."""
-    return _post(settings.EASY_SERVICE_SMS_ENDPOINT, settings.EASY_SERVICE_SMS_X_API_KEY, {
+def send_sms(to, text, cfg=None):
+    """One SMS through Easy Service. `to` is a 10-digit Nepal mobile number.
+    `cfg`: an SmsConfig to use instead of the one in use (the Settings page's test)."""
+    cfg = cfg or sms_config()
+    return _post(cfg.endpoint, cfg.api_key, {
         'to': [to],
         'text': text,
-        'sender_id': {'NT': settings.NT_SENDER_ID, 'Ncell': settings.NCELL_SENDER_ID},
+        'sender_id': {'NT': cfg.nt_sender_id, 'Ncell': cfg.ncell_sender_id},
         'message_type': 'plain',
     })
 
 
-def send_whatsapp(to, text):
-    """One WhatsApp message through Branding Beam. `to` is +977… (or another country's +number)."""
-    return _post(settings.BRANDING_BEAM_ENDPOINT, settings.BRANDING_BEAM_X_API_KEY, {
+def send_whatsapp(to, text, cfg=None):
+    """One WhatsApp message through Branding Beam. `to` is +977… (or another country's +number).
+    `cfg`: a WhatsAppConfig to use instead of the one in use (the Settings page's test)."""
+    cfg = cfg or whatsapp_config()
+    return _post(cfg.endpoint, cfg.api_key, {
         'to': to,
         'text': text,
-        'delay': settings.BRANDING_BEAM_DELAY_MS,
+        'delay': cfg.delay_ms,
     })
 
 
