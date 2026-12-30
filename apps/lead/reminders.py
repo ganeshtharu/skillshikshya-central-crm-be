@@ -30,7 +30,7 @@ from django.utils import timezone
 from apps.global_config.models import EmailLog
 from apps.lead.followup_time import skip_day_off
 from apps.lead.models import (
-    Enrollment, FollowUp, Message, Payment, Placement, PaymentPlan, ReminderConfig, ReminderLog,
+    Enrollment, FollowUp, Message, MessageBatch, Payment, Placement, PaymentPlan, ReminderConfig, ReminderLog,
 )
 from apps.lead.services import due_rows
 
@@ -297,9 +297,9 @@ def _send_messages(channel, rows, config):
                 _finish(logs, ReminderLog.Status.SKIPPED, error=NO_NUMBER[channel])
                 continue
             if batch is None:
-                batch = messaging.open_batch(channel=channel, text=text)
+                batch = messaging.open_batch(channel=channel, text=text, source=MessageBatch.Source.REMINDER)
             message = Message.objects.create(
-                workspace_id=enrollment.lead.workspace_id, channel=channel, to_phone=number, text=body,
+                workspace_id=enrollment.course.workspace_id, channel=channel, to_phone=number, text=body,
                 lead=enrollment.lead, batch=batch, source=Message.Source.REMINDER,
             )
             ReminderLog._base_manager.filter(pk__in=[log.pk for log in logs]).update(message=message)

@@ -18,14 +18,20 @@ new counselor.
 The history gets a "Workspace" row with both names and the note, and the lead
 gets a "Transferred from <old workspace>" tag.
 
-A lead with a student, an enrollment or a B2B training or expense stays where it is:
-money, invoices, batch seats and Teams licences belong to the workspace they
-were made in. B2B visits go with the lead.
+A student (a lead with a student record or an enrollment) moves only for a
+user with student.transfer_student, and only the student moves: the student
+record (with its documents) and the lead. Enrollments, payments, invoices,
+batch seats, Teams licences and certificates stay in the old workspace, still
+linked to the student (enrollments are scoped by their course's workspace,
+apps.workspace.scoping), so the old workspace's batches, dues and reports keep
+them. The emails about an enrollment stay there too. Pending follow-ups,
+dues follow-ups included, go with the lead.
+
+A lead with a B2B training or expense stays where it is. B2B visits go with the lead.
 Call-minute charges stay in the old workspace's balance too: the minutes
 were spent there.
 """
 from django.db import transaction
-from django.db.models import Q
 
 from apps.lead.models import (
     Campaign, Enrollment, Expense, FollowUp, Lead, LeadAction, LeadCall, LeadChange, LeadCourseInterest,
@@ -46,16 +52,33 @@ def transferred_tag_name(workspace):
     return f'Transferred from {workspace.name}'
 
 
-def why_not(lead):
-    """Why this lead can't move, or None when it can."""
+MOVE_STUDENTS = 'student.transfer_student'
+MOVE_LEADS = 'lead.transfer_lead'
+
+
+def is_student(lead):
+    """A lead with a student record or an enrollment moves as a student."""
     from apps.student.models import Student
+
+    return bool(
+        lead.is_converted
+        or Student._base_manager.filter(lead=lead).exists()
+        or Enrollment._base_manager.filter(lead=lead).exists()
+    )
+
+
+def why_not(lead, user=None):
+    """Why this lead can't move (for `user`, when given), or None when it can."""
+    from apps.global_config.permissions import can
 
     if lead.is_deleted:
         return 'This lead is in the recycle bin.'
-    if lead.is_converted or Student._base_manager.filter(lead=lead).exists():
-        return 'A student stays in its workspace.'
-    if Enrollment._base_manager.filter(lead=lead).exists():
-        return 'A lead with an enrollment stays in its workspace.'
+    if user is not None:
+        if is_student(lead):
+            if not can(user, MOVE_STUDENTS):
+                return 'This is a student. Moving students needs the "Move students to another workspace" right.'
+        elif not can(user, MOVE_LEADS):
+            return 'Moving leads needs the "Move leads to another workspace" right.'
     if Training._base_manager.filter(lead=lead).exists():
         return 'A lead with trainings stays in its workspace.'
     if Expense._base_manager.filter(lead=lead).exists():
@@ -148,7 +171,7 @@ def transfer(lead, workspace, *, user, note, counselor=KEEP, twins=None):
     lead = Lead._base_manager.select_for_update(of=('self',)).select_related(
         'workspace', 'status', 'assigned_counselor',
     ).get(pk=lead.pk)
-    reason = why_not(lead)
+    reason = why_not(lead, user)
     if reason:
         raise ActionRefused(reason)
     if lead.workspace_id == workspace.pk:
@@ -205,6 +228,7 @@ def transfer(lead, workspace, *, user, note, counselor=KEEP, twins=None):
         if not can_open(followup.assigned_to, workspace):
             FollowUp._base_manager.filter(pk=followup.pk).update(assigned_to=counselor)
 
+    _move_students(lead, workspace, counselor, twins)
     _move_emails(lead, workspace)
 
     LeadChange.objects.create(
@@ -219,15 +243,49 @@ def transfer(lead, workspace, *, user, note, counselor=KEEP, twins=None):
     return lead
 
 
+def _move_students(lead, workspace, counselor, twins):
+    """The lead's student record moves with it; its documents follow (they are
+    scoped through the student). Its enrollments stay (see the module notes)."""
+    from apps.student.models import Student
+
+    for student in Student._base_manager.filter(lead=lead).select_related('source', 'assigned_counselor'):
+        keeps = student.assigned_counselor if can_open(student.assigned_counselor, workspace) else counselor
+        Student._base_manager.filter(pk=student.pk).update(
+            workspace=workspace, source=twins.source(student.source), assigned_counselor=keeps,
+        )
+
+
+def stays_behind(lead):
+    """What of a student stays in the old workspace, and the dues follow-ups that go along."""
+    from apps.course.models import Certificate
+    from apps.invoices.models import Invoice
+    from apps.lead.models import Payment
+
+    enrollments = Enrollment._base_manager.filter(lead=lead)
+    return {
+        'enrollments': enrollments.count(),
+        'payments': Payment._base_manager.filter(enrollment__in=enrollments).count(),
+        'invoices': Invoice._base_manager.filter(enrollment__in=enrollments).count(),
+        'certificates': Certificate._base_manager.filter(enrollment__in=enrollments).count(),
+        'dues_followups_moving': FollowUp._base_manager.filter(
+            lead=lead, status=FollowUp.Status.PENDING, enrollment__isnull=False,
+        ).count(),
+    }
+
+
 def _move_emails(lead, workspace):
-    """The emails sent to the lead move too, so they stay in its history."""
+    """The emails sent to the lead move too, so they stay in its history. The
+    ones about an enrollment (invoices, receipts, reminders) stay with it."""
     from apps.global_config.models import EmailLog
 
-    EmailLog._base_manager.filter(Q(lead=lead) | Q(enrollment__lead=lead)).update(workspace=workspace)
+    EmailLog._base_manager.filter(
+        lead=lead, enrollment__isnull=True, invoice__isnull=True, certificate__isnull=True,
+    ).update(workspace=workspace)
     # So do its SMS / WhatsApp messages and automation runs (their bulk sends stay).
     from apps.lead.models import AutomationRun, Message
 
-    Message._base_manager.filter(lead=lead).update(workspace=workspace)
+    # Payment reminder messages are about an enrollment: they stay with it.
+    Message._base_manager.filter(lead=lead).exclude(reminder_logs__isnull=False).update(workspace=workspace)
     AutomationRun._base_manager.filter(lead=lead).update(workspace=workspace)
 
 

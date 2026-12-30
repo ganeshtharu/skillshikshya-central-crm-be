@@ -117,7 +117,7 @@ class Scope:
         sale was the first course's) are not sales.
         """
         qs = self.enrollments().filter(
-            confirmed_at__isnull=False, repeat_of__isnull=True, changed_from__isnull=True,
+            confirmed_at__isnull=False, repeat_of__isnull=True, changed_from__isnull=True, ledger_repeat=False,
         ).exclude(
             status=Enrollment.Status.PENDING,
         )

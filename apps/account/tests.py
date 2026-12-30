@@ -417,7 +417,7 @@ class RoleApiTests(APITestCase):
         self.assertFalse(member.groups.exists())
         self.assertFalse(member.has_perm('lead.add_lead'))
 
-    def test_anyone_signed_in_reads_roles_only_admins_change_them(self):
+    def test_anyone_signed_in_reads_roles_only_admins_and_role_rights_change_them(self):
         url = f'/api/groups/{self.counselor.id}/'
         self.client.force_authenticate(self.member)
         self.assertEqual(self.client.get('/api/groups/').status_code, 200)
@@ -426,12 +426,41 @@ class RoleApiTests(APITestCase):
         self.assertEqual(self.client.patch(url, {'name': 'Mine'}, format='json').status_code, 403)
         self.assertEqual(self.client.delete(url).status_code, 403)
         self.assertEqual(self.client.get('/api/permissions/').status_code, 403)
-        # Even with every right on roles, changing them stays with admins.
-        self.member.user_permissions.set(Permission.objects.filter(content_type__app_label='auth'))
-        self.client.force_authenticate(User.objects.get(pk=self.member.pk))
-        self.assertEqual(self._add('Mine').status_code, 403)
+        self.assertEqual(self.client.get('/api/permissions/grouped/').status_code, 403)
         self.client.force_authenticate(None)
         self.assertEqual(self.client.get('/api/groups/').status_code, 401)
+
+    def test_with_role_rights_only_rights_they_hold_are_given_or_taken(self):
+        from apps.global_config.testing import give_rights
+
+        member = give_rights(self.member, 'auth.add_group', 'auth.change_group', 'auth.delete_group', 'lead.view_lead')
+        self.client.force_authenticate(member)
+        self.assertEqual(self.client.get('/api/permissions/').status_code, 200)
+        self.assertEqual(self.client.get('/api/permissions/grouped/').status_code, 200)
+
+        response = self._add('Viewers', permissions=[self.view_lead.id])
+        self.assertEqual(response.status_code, 201, response.data)
+        add_lead = Permission.objects.get(content_type__app_label='lead', codename='add_lead')
+        refused = self._add('Adders', permissions=[add_lead.id])
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn('rights you have yourself', str(refused.data['permissions']))
+        self.assertIn('Lead: Add', str(refused.data['permissions']))
+
+        # The counselor role has add_lead: renaming it is fine, taking add_lead away is not.
+        url = f'/api/groups/{self.counselor.id}/'
+        self.assertEqual(self.client.patch(url, {'name': 'Counselors'}, format='json').status_code, 200)
+        self.assertEqual(self.client.patch(url, {'permissions': []}, format='json').status_code, 400)
+        self.assertEqual(self.client.delete(url).status_code, 403)
+        self.assertTrue(Group.objects.filter(pk=self.counselor.pk).exists())
+
+        # A right the Roles screen doesn't offer can't be given, even when held.
+        hidden = Permission.objects.get(content_type__app_label='auth', codename='view_permission')
+        member.user_permissions.add(hidden)
+        self.client.force_authenticate(User.objects.get(pk=member.pk))
+        self.assertEqual(self._add('Hidden', permissions=[hidden.id]).status_code, 400)
+
+        viewers = Group.objects.get(name='Viewers')
+        self.assertEqual(self.client.delete(f'/api/groups/{viewers.pk}/').status_code, 204)
 
     def test_permission_list_has_no_leftover_lead_type(self):
         from apps.account.viewsets.permission_viewset import PermissionViewSet
@@ -455,13 +484,28 @@ class RoleApiTests(APITestCase):
         self.assertEqual(sorted(u['email'] for u in response.data['results']), ['both@test.com', 'senior@test.com'])
 
     def test_permission_list_is_readable_and_skips_role_rights(self):
-        results = self.client.get('/api/permissions/?page_size=500').data['results']
+        results = []
+        page = 1
+        while True:
+            data = self.client.get(f'/api/permissions/?page_size=100&page={page}').data
+            results += data['results']
+            if not data['next']:
+                break
+            page += 1
+        grouped = self.client.get('/api/permissions/grouped/').data['sections']
+        self.assertEqual(
+            sorted(r['id'] for s in grouped for g in s['groups'] for r in g['rights']), sorted(p['id'] for p in results),
+        )
         sections = {p['content_type_name'] for p in results}
-        self.assertIn('Lead call', sections)
-        self.assertIn('Shift', sections)  # course.batch
-        self.assertNotIn('Group', sections)
+        self.assertIn('Calls', sections)  # lead.leadcall
+        self.assertIn('Shifts', sections)  # course.batch
+        self.assertIn('Roles', sections)  # auth.group: add, change and delete only
         self.assertNotIn('Permission', sections)
         self.assertFalse(any('.' in s for s in sections))
+        roles = sorted(p['codename'] for p in results if p['content_type_name'] == 'Roles')
+        self.assertEqual(roles, ['add_group', 'change_group', 'delete_group'])
+        purge = next(p for p in results if p['perm'] == 'lead.purge_lead')
+        self.assertEqual((purge['section'], purge['label']), ('Leads', 'Delete for good'))
 
 
 class NoBranchSignInTests(APITestCase):

@@ -84,13 +84,21 @@ class BulkMessageSerializer(MessageTextSerializer):
     leads = serializers.ListField(child=serializers.IntegerField(), required=False, default=list)
     students = serializers.ListField(child=serializers.IntegerField(), required=False, default=list)
     enrollments = serializers.ListField(child=serializers.IntegerField(), required=False, default=list)
+    # Numbers typed in besides them ("9800000001, 9800000002", or a list).
+    extra_numbers = serializers.JSONField(required=False, default='')
     gap_min = serializers.IntegerField(min_value=messaging.GAP_FLOOR, max_value=messaging.GAP_LIMIT, required=False)
     gap_max = serializers.IntegerField(min_value=messaging.GAP_FLOOR, max_value=messaging.GAP_LIMIT, required=False)
     dry_run = serializers.BooleanField(required=False, default=False)
 
     def validate(self, attrs):
-        if not (attrs['leads'] or attrs['students'] or attrs['enrollments']):
-            raise ValidationError({'leads': ['Pick at least one person.']})
+        from apps.lead.serializers import typed_in
+
+        typed_in(
+            attrs, 'extra_numbers', lambda raw: messaging.read_numbers(attrs['channel'], raw), messaging.EXTRA_LIMIT,
+            what='phone numbers', one='phone number', dry_run=attrs.get('dry_run'),
+        )
+        if not (attrs['leads'] or attrs['students'] or attrs['enrollments'] or attrs['extra_numbers']):
+            raise ValidationError({'leads': ['Pick at least one person, or type a number.']})
         attrs['leads'], attrs['no_lead'] = people_to_leads(
             list(dict.fromkeys(attrs['leads'])), attrs['students'], attrs['enrollments'],
         )
@@ -130,6 +138,7 @@ class MessageSerializer(serializers.ModelSerializer):
 class MessageBatchSerializer(serializers.ModelSerializer):
     channel_display = serializers.CharField(source='get_channel_display', read_only=True)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    source_display = serializers.CharField(source='get_source_display', read_only=True)
     created_by_name = serializers.CharField(source='created_by.name', read_only=True, default=None)
     counts = serializers.SerializerMethodField()
     seconds_left = serializers.SerializerMethodField()
@@ -138,8 +147,8 @@ class MessageBatchSerializer(serializers.ModelSerializer):
     class Meta:
         model = MessageBatch
         fields = [
-            'id', 'channel', 'channel_display', 'status', 'status_display', 'text', 'gap_min', 'gap_max',
-            'next_send_at', 'counts', 'seconds_left', 'can_cancel',
+            'id', 'channel', 'channel_display', 'status', 'status_display', 'source', 'source_display',
+            'text', 'gap_min', 'gap_max', 'next_send_at', 'counts', 'seconds_left', 'can_cancel', 'skipped',
             'created_by', 'created_by_name', 'created_at', 'finished_at',
         ]
         read_only_fields = fields
@@ -160,7 +169,8 @@ class MessageBatchSerializer(serializers.ModelSerializer):
 
 
 def _may_cancel(user, batch):
-    return bool(user and (user.is_staff or batch.created_by_id == user.pk))
+    """Who started the send, staff, or a role with "Stop anyone's send"."""
+    return bool(user and (batch.created_by_id == user.pk or can(user, 'lead.change_messagebatch')))
 
 
 def _batch_payload(batch, request):
@@ -207,7 +217,10 @@ def bulk_send(request, leads_queryset):
     )
     gap = {'min': data['gap_min'], 'max': data['gap_max']}
     if data['dry_run']:
-        check = messaging.check_bulk(leads, request.user, channel=channel, text=data['text'])
+        check = messaging.check_bulk(
+            leads, request.user, channel=channel, text=data['text'], extra_numbers=data['extra_numbers'],
+        )
+        check['extra_numbers']['invalid'] = data['extra_numbers_invalid']
         return Response({
             **check, 'no_lead': data['no_lead'], 'gap': gap,
             'estimated_seconds': messaging.estimate_seconds(check['sending'], data['gap_min'], data['gap_max']),
@@ -215,10 +228,10 @@ def bulk_send(request, leads_queryset):
     _check_ready(channel)
     batch, skipped = messaging.start_batch(
         leads, request.user, channel=channel, text=data['text'],
-        gap_min=data['gap_min'], gap_max=data['gap_max'],
+        gap_min=data['gap_min'], gap_max=data['gap_max'], extra_numbers=data['extra_numbers'],
+        also_skipped=[{'id': row['id'], 'name': row['name'], 'reason': 'No lead', 'student': True}
+                      for row in data['no_lead']],
     )
-    skipped += [{'id': row['id'], 'name': row['name'], 'reason': 'No lead', 'student': True}
-                for row in data['no_lead']]
     if batch is None:
         return Response({
             'detail': f'Nobody picked has a number for {CHANNEL_NAME[channel]}.', 'skipped': skipped,
@@ -260,7 +273,7 @@ class MessageBatchFilter(django_filters.FilterSet):
 
     class Meta:
         model = MessageBatch
-        fields = ['channel', 'status', 'created_by']
+        fields = ['channel', 'status', 'source', 'created_by']
 
     def filter_mine(self, queryset, name, value):
         return queryset.filter(created_by=self.request.user) if value else queryset
@@ -275,13 +288,14 @@ class MessageBatchViewSet(ReadRights, viewsets.ReadOnlyModelViewSet):
     filterset_class = MessageBatchFilter
 
     def get_queryset(self):
-        return messaging.with_counts(MessageBatch.objects.select_related('created_by'))
+        # Counting drops the model's ordering: newest first again.
+        return messaging.with_counts(MessageBatch.objects.select_related('created_by')).order_by('-created_at', '-id')
 
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
         batch = self.get_object()
         if not _may_cancel(request.user, batch):
-            raise PermissionDenied('Only who started this send, or an admin, can stop it.')
+            raise PermissionDenied('Only who started this send, or someone allowed to stop anyone’s send, can stop it.')
         cancelled = messaging.cancel_batch(batch, request.user)
         return Response({'cancelled': cancelled, 'batch': _batch_payload(batch, request)})
 

@@ -337,6 +337,10 @@ class EmailLog(models.Model):
     )
     created_at = models.DateTimeField(auto_now_add=True)
     sent_at = models.DateTimeField(null=True, blank=True)
+    # The bulk email it was part of (lead.EmailBatch), for the sends history.
+    batch = models.ForeignKey(
+        'lead.EmailBatch', on_delete=models.SET_NULL, null=True, blank=True, related_name='emails',
+    )
 
     class Meta:
         db_table = 'email_log'

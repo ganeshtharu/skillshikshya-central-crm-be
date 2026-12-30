@@ -74,7 +74,10 @@ class Student(models.Model):
     class Meta:
         db_table = 'students'
         ordering = ['-created_at']
-        permissions = [('move_branch', 'Can move student to another branch')]
+        permissions = [
+            ('move_branch', 'Can move student to another branch'),
+            ('transfer_student', 'Can move a student to another workspace'),
+        ]
 
     def __str__(self):
         return f'{self.student_id} - {self.full_name}'

@@ -202,29 +202,95 @@ class TransferTests(APITestCase):
         change = LeadChange._base_manager.get(lead=self.lead, field='status')
         self.assertEqual((change.from_value, change.to_value), ('Interested', first.name))
 
-    def test_students_and_enrollments_stay(self):
+    def test_a_student_moves_only_with_the_right_and_its_enrollments_stay(self):
+        from apps.student.models import StudentDocument
+
         with use_workspace(self.b2c.id):
             enrolled = Lead.objects.create(full_name='Sita', phone='9803334444', branch=self.branch)
-            Enrollment.objects.create(
+            enrollment = Enrollment.objects.create(
                 lead=enrolled, course=self.python, enrollment_date=date.today(), listed_fee=100, agreed_amount=100,
             )
             student = Lead.objects.create(full_name='Gita', phone='9805556666', branch=self.branch)
-            Student.objects.create(full_name='Gita', phone='9805556666', lead=student)
-        self.sign_in(self.admin)
+            record = Student.objects.create(full_name='Gita', phone='9805556666', lead=student, source=self.facebook)
+            document = StudentDocument.objects.create(
+                student=record, document_type='Citizenship', file='https://files.test/c.pdf',
+            )
+            about_enrollment = EmailLog.objects.create(
+                kind='enrollment_pending', to_email='s@b.test', subject='s', body_html='', body_text='',
+                lead=enrolled, enrollment=enrollment,
+            )
+            to_the_lead = EmailLog.objects.create(
+                kind='lead_email', to_email='s@b.test', subject='s', body_html='', body_text='', lead=enrolled,
+            )
+            dues = FollowUp.objects.create(
+                lead=enrolled, enrollment=enrollment, scheduled_at=timezone.now() + timedelta(days=1),
+                assigned_to=self.mina, purpose='Collect the balance',
+            )
 
+        # Moving leads isn't moving students.
+        self.mina.user_permissions.add(Permission.objects.get(codename='transfer_lead'))
+        self.sign_in(User.objects.get(pk=self.mina.pk))
         preview = self.move(self.lead, enrolled, student, dry_run=True, note='')
-        reasons = {row['id']: row['reason'] for row in preview.data['leads']}
-        self.assertEqual(reasons, {
-            self.lead.pk: None,
-            enrolled.pk: 'A lead with an enrollment stays in its workspace.',
-            student.pk: 'A student stays in its workspace.',
-        })
-
+        rows = {row['id']: row for row in preview.data['leads']}
+        self.assertIsNone(rows[self.lead.pk]['reason'])
+        self.assertFalse(rows[self.lead.pk]['is_student'])
+        for lead in (enrolled, student):
+            self.assertIn('Move students to another workspace', rows[lead.pk]['reason'])
         response = self.move(self.lead, enrolled, student)
         self.assertEqual(response.data['moved'], [self.lead.pk])
         self.assertEqual({row['id'] for row in response.data['skipped']}, {enrolled.pk, student.pk})
         self.assertEqual(self.fresh(enrolled).workspace_id, self.b2c.id)
-        self.assertEqual(self.fresh(student).workspace_id, self.b2c.id)
+
+        self.sign_in(self.admin)
+        preview = self.move(enrolled, student, dry_run=True, note='')
+        rows = {row['id']: row for row in preview.data['leads']}
+        self.assertIsNone(rows[enrolled.pk]['reason'])
+        self.assertTrue(rows[enrolled.pk]['is_student'])
+        self.assertEqual(rows[enrolled.pk]['stays_behind'], {
+            'enrollments': 1, 'payments': 0, 'invoices': 0, 'certificates': 0, 'dues_followups_moving': 1,
+        })
+        response = self.move(enrolled, student)
+        self.assertEqual(sorted(response.data['moved']), sorted([enrolled.pk, student.pk]))
+
+        # The student and the lead are in Master class now...
+        self.assertEqual(self.fresh(enrolled).workspace_id, self.mc.id)
+        record = Student._base_manager.get(pk=record.pk)
+        self.assertEqual(record.workspace_id, self.mc.id)
+        self.assertEqual(record.source.workspace_id, self.mc.id)
+        self.assertEqual(record.source.name, 'Facebook')
+        with use_workspace(self.mc.id):
+            self.assertTrue(StudentDocument.objects.filter(pk=document.pk).exists())
+            self.assertFalse(Enrollment.objects.filter(pk=enrollment.pk).exists())
+            self.assertTrue(FollowUp.objects.filter(pk=dues.pk).exists())
+        # ...the enrollment stays in B2C, still the student's.
+        with use_workspace(self.b2c.id):
+            self.assertTrue(Enrollment.objects.filter(pk=enrollment.pk, lead=enrolled).exists())
+        self.assertEqual(EmailLog._base_manager.get(pk=about_enrollment.pk).workspace_id, self.b2c.id)
+        self.assertEqual(EmailLog._base_manager.get(pk=to_the_lead.pk).workspace_id, self.mc.id)
+
+    def test_students_can_be_picked_by_student_id(self):
+        with use_workspace(self.b2c.id):
+            lead = Lead.objects.create(full_name='Gita', phone='9805556666', branch=self.branch)
+            record = Student.objects.create(full_name='Gita', phone='9805556666', lead=lead)
+            loose = Student.objects.create(full_name='No lead', phone='9805550000')
+        self.sign_in(self.admin)
+        body = {'workspace': 'masterclass', 'note': 'Moved'}
+        response = self.client.post('/api/leads/transfer/', {**body, 'students': [record.pk]}, format='json')
+        self.assertEqual(response.data['moved'], [lead.pk], response.data)
+        response = self.client.post('/api/leads/transfer/', {**body, 'students': [loose.pk]}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.client.post('/api/leads/transfer/', body, format='json').status_code, 400)
+
+    def test_moving_students_needs_only_the_student_right(self):
+        with use_workspace(self.b2c.id):
+            lead = Lead.objects.create(full_name='Gita', phone='9805556666', branch=self.branch)
+            Student.objects.create(full_name='Gita', phone='9805556666', lead=lead)
+        self.ram.workspaces.add(self.mc)
+        self.ram.user_permissions.add(Permission.objects.get(codename='transfer_student'))
+        self.sign_in(User.objects.get(pk=self.ram.pk))
+        response = self.move(self.lead, lead)
+        self.assertEqual(response.data['moved'], [lead.pk], response.data)
+        self.assertIn('Move leads to another workspace', response.data['skipped'][0]['reason'])
 
     def test_a_lead_with_the_same_phone_there_is_shown(self):
         with use_workspace(self.mc.id):

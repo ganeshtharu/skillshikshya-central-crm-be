@@ -63,7 +63,7 @@ def start_payment(request, code):
     from apps.lead.services import payment_refusal
 
     enrollment = enrollment_for(code)
-    with use_workspace(enrollment.lead.workspace_id):
+    with use_workspace(enrollment.course.workspace_id):
         cfg = fonepay_config()
         if not can_pay_online(enrollment, cfg):
             return Response(
@@ -102,7 +102,7 @@ def fonepay_return(request):
     )
     if online is None:
         raise Http404
-    with use_workspace(online.enrollment.lead.workspace_id):
+    with use_workspace(online.enrollment.course.workspace_id):
         result = settle(online, request.GET.dict())
     return HttpResponseRedirect(f'{fee_link(online.enrollment)}?payment={result}')
 
@@ -216,7 +216,7 @@ def recheck_online_payments():
     ).select_related('enrollment__lead')
     done = 0
     for online in waiting:
-        with use_workspace(online.enrollment.lead.workspace_id):
+        with use_workspace(online.enrollment.course.workspace_id):
             if recheck(online) == OnlinePayment.Status.PAID:
                 done += 1
     return done

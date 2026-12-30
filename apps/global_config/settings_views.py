@@ -1,5 +1,6 @@
 """Settings page: Cloud storage (R2), Email (SMTP), TidyCal, Fonepay, Organisation, Lead exports,
-Certificate and SMS and WhatsApp. Admins only.
+Certificate and SMS and WhatsApp. Staff, or the page's own right: change_<page>settings
+(apps.account.rights lists them).
 
 GET shows the values in use now (saved on this page, else from .env). Secrets
 are never sent back, only whether one is set. PUT saves the whole form; a blank
@@ -12,9 +13,10 @@ from dataclasses import replace
 from django.conf import settings
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import IsAdminUser
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from apps.global_config.permissions import screen
 from apps.global_config.integrations import (
     email_config, r2_config, run_r2_test, send_test_email, sms_config, whatsapp_config,
 )
@@ -78,7 +80,7 @@ def _email_payload(request):
 
 
 @api_view(['GET', 'PUT'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_storagesettings')])
 def storage_settings(request):
     if request.method == 'GET':
         return Response(_storage_payload())
@@ -104,7 +106,7 @@ def storage_settings(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_storagesettings')])
 def test_storage(request):
     serializer = StorageTestSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
@@ -126,7 +128,7 @@ def test_storage(request):
 
 
 @api_view(['GET', 'PUT'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_emailsettings')])
 def email_settings(request):
     if request.method == 'GET':
         return Response(_email_payload(request))
@@ -151,7 +153,7 @@ def email_settings(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_emailsettings')])
 def test_email(request):
     serializer = EmailTestSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
@@ -180,7 +182,7 @@ def _organisation_payload():
 
 
 @api_view(['GET', 'PUT'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_organisationsettings')])
 def organisation_settings(request):
     """Who emails, invoices and receipts come from."""
     if request.method == 'GET':
@@ -220,7 +222,7 @@ def _chat_webhook_error(value):
 
 
 @api_view(['GET', 'PUT'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_certificatesettings')])
 def certificate_settings(request):
     """Who signs the completion certificates, the signature and stamp images, and
     the Google Chat space told about each one.
@@ -276,7 +278,7 @@ def _lead_export_payload():
 
 
 @api_view(['GET', 'PUT'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_leadexportsettings')])
 def lead_export_settings(request):
     """Whether admins get an email after each leads export (apps.lead.exports)."""
     if request.method == 'GET':
@@ -366,7 +368,7 @@ def _pick_team(row, cfg, team_id):
 
 
 @api_view(['GET', 'PUT', 'DELETE'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_tidycalsettings')])
 def tidycal_settings(request):
     """The TidyCal token and team.
 
@@ -415,7 +417,7 @@ def _drop_webhook_quietly(row, cfg):
 
 
 @api_view(['POST', 'DELETE'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_tidycalsettings')])
 def tidycal_live_updates(request):
     """Live updates: POST adds a TidyCal webhook for booking changes, DELETE removes it.
 
@@ -460,7 +462,7 @@ def tidycal_live_updates(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_tidycalsettings')])
 def test_tidycal(request):
     """Try the token as typed (or the one in use) without saving it."""
     serializer = TidyCalSettingsSerializer(data=request.data)
@@ -490,7 +492,7 @@ def _fonepay_payload():
 
 
 @api_view(['GET', 'PUT', 'DELETE'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_fonepaysettings')])
 def fonepay_settings(request):
     """Fonepay for the fee page. PUT saves the form (a blank secret key keeps
     the saved one); DELETE removes the merchant details and turns it off."""
@@ -578,7 +580,7 @@ def _apply_messaging(row, data):
 
 
 @api_view(['GET', 'PUT'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_messagingsettings')])
 def messaging_settings(request):
     """Easy Service (SMS) and Branding Beam (WhatsApp) accounts, for the whole CRM.
     A value left blank uses the server's .env one. See docs/frontend-messaging-settings.md."""
@@ -594,7 +596,7 @@ def messaging_settings(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_messagingsettings')])
 def test_messaging(request):
     """Send one real message to `to`, with the form as typed (not saved) over the
     values in use. Answers 200 with ok true/false, like the other Test buttons."""

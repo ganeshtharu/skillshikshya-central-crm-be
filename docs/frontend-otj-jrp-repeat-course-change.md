@@ -535,6 +535,39 @@ When converting a lead or enrolling a student, once a course is picked:
 
 ---
 
+### 6.3 Repeat from Ledger (enrolled before the CRM)
+
+The old Google Sheet on the Ledger page has an **Enrollment status** column. When it says **Enrolled**, the person joined before the CRM existed, so they have no enrollment here to repeat. They can still repeat a batch: free, with no payment, marked as a repeat.
+
+**Who can:** each row of `GET /api/leads/ledger/` has a new field, `can_repeat`. It is `true` when one of the person's sheet rows says Enrolled (any capitalisation). Show a **Repeat batch** button on those rows only.
+
+```
+POST /api/leads/{lead_id}/ledger-repeat/
+{ "batch": 8, "shift": null, "reason": "", "started_on": null }     // only batch is required
+201 → the new enrollment (same shape as every enrollment), with:
+      "ledger_repeat": true, "is_repeat": true, "repeat_of": null,
+      "status": "confirmed", "listed_fee": "0.00", "agreed_amount": "0.00", "current_batch": 8
+```
+
+- **Dialog:**
+  1. pick a course, then one of its batches, and a shift if the batch has shifts;
+  2. optionally add a reason; left blank it becomes "Repeats Demo Python in Demo Python B2 (enrolled before the CRM)";
+  3. Save.
+  
+  Reuse the batch and shift pickers of the Repeat dialog (6.2). Nothing asks for money.
+- **What happens:**
+  - The person gets a free, confirmed seat in the batch: no fee, no invoice, no payment.
+  - They become a student, like a confirmed enrollment: a student record, the Enrolled action, open follow-ups cancelled. So they leave the Ledger list, which hides students unless `?with_students=true`.
+- **Batch sheet:** they show in the **Repeat** section (`section: "repeat"`) with `ledger_repeat: true`. Show a "Repeat" tag and, for these rows, "Enrolled before the CRM" instead of the home batch. Batch money doesn't count them as paying students.
+- **Payments:** refused on this seat with 400 "This is a repeat seat of someone who enrolled before the CRM: it takes no payments." The same goes for money entries. Hide the Record payment, Discount and Extra charge buttons when `ledger_repeat` is true.
+- **Errors** (400 `{"detail": …}`):
+  - the sheet doesn't say Enrolled: "Only someone the old sheet shows as Enrolled can repeat from Ledger.";
+  - they already have an enrollment of that course in the CRM: "They already have a Demo Python enrollment. Use Repeat on that enrollment instead.";
+  - a full or closed batch: the usual seat errors.
+- **Right:** `lead.add_enrollment` **and** `lead.change_enrollment`, the same as Enroll. Without them the answer is 403.
+- **Enrollment lists:** `?is_repeat=true` now includes these seats too.
+- **Repeating again later:** after this, the normal **Repeat** (6.2) works on the new seat.
+
 ## 7. Change batch or course
 
 ### 7.1 Change batch (same course)

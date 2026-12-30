@@ -87,14 +87,32 @@ NO_READ_MESSAGE = "You don't have permission to see this."
 
 
 def can(user, right):
-    """True when the user holds this right. Staff hold every right."""
+    """True when the user holds this right. Staff hold every right.
+
+    A tuple of rights means any one of them."""
     if not (user and user.is_authenticated):
         return False
     if right == OPEN or user.is_staff:
         return True
     if right == STAFF:
         return False
+    if isinstance(right, (tuple, list)):
+        return any(user.has_perm(one) for one in right)
     return user.has_perm(right)
+
+
+def screen(right):
+    """Permission class for a function view whose reads and saves need the same
+    right, e.g. a Settings page: staff, or a user with `right` (a tuple: any one)."""
+
+    class Screen(BasePermission):
+        read_right = right
+        message = "You don't have permission to do this."
+
+        def has_permission(self, request, view):
+            return can(request.user, right)
+
+    return Screen
 
 
 class ReadRights:

@@ -261,7 +261,7 @@ def notice_left_early(enrollment_id):
         certificate_chat.queue(certificate_chat.left_early_card(cert, enrollment))
         if cert.issued_by_id and cert.issued_by.is_active:
             Notification.objects.create(
-                workspace_id=enrollment.lead.workspace_id,
+                workspace_id=enrollment.course.workspace_id,
                 recipient=cert.issued_by,
                 title='Certificate issued early: student left',
                 message=(

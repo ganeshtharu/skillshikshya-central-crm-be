@@ -5,8 +5,10 @@ Uses the flow helpers of apps/course/test_flow_batches.py.
 from decimal import Decimal
 
 from apps.course.test_flow_batches import FlowBase
+from apps.account.models import User
+from apps.global_config.testing import give_rights
 from apps.invoices.models import Invoice
-from apps.lead.models import Adjustment, Enrollment
+from apps.lead.models import Adjustment, Enrollment, Lead, LeadSheetRow
 
 
 def D(value):
@@ -254,3 +256,56 @@ class ChangeCourseTests(FlowBase):
         self._ok(self._change(old, self.java, self.java1), 201)
         data = self._ok(self.client.get('/api/reports/agents/'))
         self.assertEqual(sum(row['sales'] for row in data['results']), 1)
+
+
+class LedgerRepeatTests(FlowBase):
+    """Ledger: someone the old sheet shows as Enrolled repeats a batch with no payment."""
+
+    def setUp(self):
+        super().setUp()
+        self.b15 = self._batch('Batch 15', seats=5)
+        self.old = self._lead()
+        Lead.objects.filter(pk=self.old.pk).update(ledger_at=self.old.created_at)
+        LeadSheetRow.objects.create(lead=self.old, sheet='Enquiries', row_key='r1', enrollment_status='Enrolled')
+
+    def _repeat(self, lead, batch, **body):
+        return self.client.post(f'/api/leads/{lead.id}/ledger-repeat/', {'batch': batch.id, **body}, format='json')
+
+    def test_the_ledger_says_who_can_repeat(self):
+        other = self._lead()
+        Lead.objects.filter(pk=other.pk).update(ledger_at=other.created_at)
+        LeadSheetRow.objects.create(lead=other, sheet='Enquiries', row_key='r2', enrollment_status='Not enrolled')
+        rows = {r['id']: r for r in self.client.get('/api/leads/ledger/?page_size=50').data['results']}
+        self.assertTrue(rows[self.old.id]['can_repeat'])
+        self.assertFalse(rows[other.id]['can_repeat'])
+        self._refused(self._repeat(other, self.b15), 'shows as Enrolled')
+
+    def test_a_free_repeat_seat_and_they_become_a_student(self):
+        data = self._ok(self._repeat(self.old, self.b15), 201)
+        repeat = Enrollment.objects.get(pk=data['id'])
+        self.assertTrue(repeat.ledger_repeat)
+        self.assertTrue(data['is_repeat'])
+        self.assertIsNone(repeat.repeat_of_id)
+        self.assertEqual((repeat.status, repeat.agreed_amount), ('confirmed', 0))
+        self.assertEqual(repeat.current_batch_id, self.b15.id)
+        self.assertIsNotNone(repeat.student_id)
+        self.assertFalse(Invoice.objects.filter(enrollment=repeat).exists())
+        self.old.refresh_from_db()
+        self.assertTrue(self.old.is_converted)
+
+        row = self._roster(self.b15)['seated'][0]
+        self.assertEqual(row['section'], 'repeat')
+        self.assertTrue(row['ledger_repeat'])
+        self.assertEqual(self._money(self.b15)['figures']['students'], 0)
+
+        response = self.client.post(
+            self._url(repeat, 'payments/'), {'amount': '1000', 'payment_method': 'cash', 'status': 'successful',
+                                             'payment_date': '2026-12-01T10:00:00Z'}, format='json',
+        )
+        self._refused(response, 'takes no payments')
+        self._refused(self._repeat(self.old, self.b15), 'Use Repeat on that enrollment')
+
+    def test_it_needs_the_enroll_rights(self):
+        user = User.objects.create_user(email='viewer@test.com', name='Viewer', password='x')
+        self.client.force_authenticate(give_rights(user, 'lead.view_lead', 'lead.change_enrollment'))
+        self.assertEqual(self._repeat(self.old, self.b15).status_code, 403)

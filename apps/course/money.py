@@ -96,13 +96,13 @@ def batch_figures(batch_ids):
 
     enrollments = _with_money(Enrollment.objects.filter(batch_id__in=batch_ids)).values(
         'batch_id', 'status', 'agreed_amount', 'paid', 'extra', 'discount', 'write_off', 'refund',
-        'moved_out', 'credit', 'repeat_of_id',
+        'moved_out', 'credit', 'repeat_of_id', 'ledger_repeat',
     )
     for e in enrollments:
         f = figures[e['batch_id']]
         collected = e['paid'] - e['refund']
         f['collected'] += collected
-        if e['status'] in Enrollment.SEAT_STATUSES and e['repeat_of_id'] is None:
+        if e['status'] in Enrollment.SEAT_STATUSES and e['repeat_of_id'] is None and not e['ledger_repeat']:
             fee = _fee(e)
             f['students'] += 1
             f['fees'] += fee
