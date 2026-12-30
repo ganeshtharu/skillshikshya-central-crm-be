@@ -140,6 +140,24 @@ def values_for(lead, me, keys=None):
     return {key: (BY_KEY[key].value(lead, me) or '').strip() for key in wanted}
 
 
+# The variables that don't need a lead: filled in for an address or number typed in.
+NOBODY_KEYS = ('my_name', 'my_phone', 'my_email', 'today')
+
+
+def values_for_nobody(me, keys):
+    """{key: value} for someone typed in, with no lead: the lead's and
+    counselor's variables are blank, "me" and today are filled."""
+    return {
+        key: (BY_KEY[key].value(None, me) or '').strip() if key in NOBODY_KEYS else ''
+        for key in keys if key in BY_KEY
+    }
+
+
+def blank_for_typed(*texts):
+    """Labels of the variables used that stay blank for someone typed in."""
+    return [BY_KEY[key].label for key in used_keys(*texts) if key in BY_KEY and key not in NOBODY_KEYS]
+
+
 def sample_values(me):
     """Example values for a preview with no lead; "me" is the real sender."""
     values = {v.key: v.sample for v in VARIABLES}
@@ -327,12 +345,16 @@ def _count_use(template):
     )
 
 
-def _queue(lead, me, subject, body, to):
-    composed = compose(subject, body, values_for(lead, me, used_keys(subject, body)))
+def _queue(lead, me, subject, body, to, batch=None):
+    """Queue the email to `to`: filled with the lead's details, or (lead None,
+    an address typed in) with only "me" and today."""
+    keys = used_keys(subject, body)
+    values = values_for(lead, me, keys) if lead is not None else values_for_nobody(me, keys)
+    composed = compose(subject, body, values)
     log = EmailLog.objects.create(
         kind=EmailLog.Kind.LEAD_EMAIL, to_email=to, subject=composed.subject[:255],
         body_html=composed.html, body_text=composed.text, reply_to=(me.email if me else '') or '',
-        lead=lead, created_by=me,
+        lead=lead, created_by=me, batch=batch,
     )
     from apps.global_config.tasks import send_email_task
 
@@ -396,39 +418,95 @@ def people_to_leads(lead_ids, student_ids, enrollment_ids):
     return list(dict.fromkeys(order)), no_lead
 
 
-def check_bulk(leads, me, *, subject, body):
+# Addresses typed in besides the people picked, at most this many.
+EXTRA_LIMIT = 50
+_SPLIT_EMAILS = re.compile(r'[,;\s]+')
+
+
+def read_emails(raw):
+    """Addresses typed in, comma separated (or a list): (the good ones, each
+    once, lower case; the ones that aren't an email address, as typed)."""
+    from django.core.exceptions import ValidationError
+    from django.core.validators import validate_email
+
+    parts = raw if isinstance(raw, (list, tuple)) else _SPLIT_EMAILS.split(raw or '')
+    good, bad = [], []
+    for part in parts:
+        part = str(part).strip()
+        if not part:
+            continue
+        try:
+            validate_email(part)
+        except ValidationError:
+            bad.append(part)
+            continue
+        if part.lower() not in good:
+            good.append(part.lower())
+    return good, bad
+
+
+def _typed_emails(addresses, extra_emails):
+    """The typed-in addresses that aren't already a picked person's."""
+    taken = {a.lower() for a in addresses}
+    return [a for a in extra_emails if a not in taken]
+
+
+def check_bulk(leads, me, *, subject, body, extra_emails=()):
     """What sending to these leads would do: how many go, who has no email,
-    and how many leads lack each variable used."""
+    and how many leads lack each variable used. Typed-in addresses count too;
+    the lead's variables are blank in theirs."""
     keys = [k for k in used_keys(subject, body) if k in BY_KEY]
-    no_email, missing = [], {}
+    no_email, missing, addresses = [], {}, []
     sending = 0
     for lead in leads:
-        if not bulk_address(lead):
+        address = bulk_address(lead)
+        if not address:
             no_email.append({'id': lead.id, 'name': lead.display_name})
             continue
+        addresses.append(address)
         sending += 1
         values = values_for(lead, me, keys)
         for key in keys:
             if not values.get(key):
                 missing[key] = missing.get(key, 0) + 1
+    typed = _typed_emails(addresses, extra_emails)
     return {
-        'sending': sending,
+        'sending': sending + len(typed),
         'no_email': no_email,
         'missing': [{'key': k, 'label': BY_KEY[k].label, 'leads': n} for k, n in missing.items()],
+        'extra_emails': {
+            'sending': typed,
+            'already_picked': len(extra_emails) - len(typed),
+            'blank': blank_for_typed(subject, body) if typed else [],
+        },
     }
 
 
 @transaction.atomic
-def send_to_leads(leads, me, *, subject, body, template=None):
-    """Queue one email per lead with an address (bulk_address); the others are listed as skipped."""
-    sent, skipped = 0, []
+def send_to_leads(leads, me, *, subject, body, template=None, extra_emails=(), also_skipped=()):
+    """Queue one email per lead with an address (bulk_address), and one per
+    typed-in address (extra_emails, from read_emails) that isn't a picked
+    lead's, as one EmailBatch for the sends history. The others are listed as
+    skipped, with `also_skipped`. Returns {sent, skipped, batch (None when none went)}."""
+    from apps.lead.models import EmailBatch
+
+    people, skipped = [], []
     for lead in leads:
         to = bulk_address(lead)
-        if not to:
+        if to:
+            people.append((lead, to))
+        else:
             skipped.append({'id': lead.id, 'name': lead.display_name, 'reason': 'No email address'})
-            continue
-        _queue(lead, me, subject, body, to)
-        sent += 1
-    if sent:
-        _count_use(template)
-    return {'sent': sent, 'skipped': skipped}
+    skipped += list(also_skipped)
+    typed = _typed_emails([to for _lead, to in people], extra_emails)
+    if not (people or typed):
+        return {'sent': 0, 'skipped': skipped, 'batch': None}
+    batch = EmailBatch.objects.create(
+        subject=subject[:255], body=body, template=template, extra_emails=typed, skipped=skipped, created_by=me,
+    )
+    for lead, to in people:
+        _queue(lead, me, subject, body, to, batch=batch)
+    for to in typed:
+        _queue(None, me, subject, body, to, batch=batch)
+    _count_use(template)
+    return {'sent': len(people) + len(typed), 'skipped': skipped, 'batch': batch}

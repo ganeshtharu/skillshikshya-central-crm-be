@@ -6,7 +6,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from apps.global_config.permissions import OPEN, IsStaffOrReadOnly, ReadRights
+from apps.global_config.permissions import OPEN, IsStaffOrHasPermission, ReadRights, can, needs
 from apps.lead.b2b import SLUG as B2B_SLUG, ensure_b2b_setup
 from apps.workspace import manage
 from apps.workspace.models import Workspace
@@ -15,6 +15,10 @@ from apps.workspace.serializers import (
     NewWorkspaceSerializer,
     WorkspaceSerializer,
 )
+
+
+# Who sees Settings › Workspaces (with each workspace's counts).
+MANAGE = ('workspace.add_workspace', 'workspace.change_workspace', 'workspace.delete_workspace')
 
 
 class WorkspaceViewSet(
@@ -26,9 +30,10 @@ class WorkspaceViewSet(
     viewsets.GenericViewSet,
 ):
     """Every workspace. Anyone signed in reads the list (Users › Edit picks from
-    it); admins add, rename, reorder and remove them (Settings › Workspaces)."""
+    it); staff, or roles with workspace.add / change / delete_workspace, add,
+    rename and reorder, and remove them (Settings › Workspaces)."""
 
-    permission_classes = [IsAuthenticated, IsStaffOrReadOnly]
+    permission_classes = [IsAuthenticated, IsStaffOrHasPermission]
     read_perm = OPEN
     queryset = Workspace.objects.all()
     pagination_class = None
@@ -36,7 +41,7 @@ class WorkspaceViewSet(
     def get_serializer_class(self):
         if self.action == 'create':
             return NewWorkspaceSerializer
-        if self.action == 'list' and not self.request.user.is_staff:
+        if self.action == 'list' and not can(self.request.user, MANAGE):
             return WorkspaceSerializer
         return ManagedWorkspaceSerializer
 
@@ -60,6 +65,11 @@ class WorkspaceViewSet(
             manage.remove(instance)
         except ValueError as exc:
             raise ValidationError({'detail': str(exc)})
+
+    def get_permissions(self):
+        if self.action == 'reorder':
+            return [IsAuthenticated(), needs('workspace.change_workspace')()]
+        return super().get_permissions()
 
     @action(detail=False, methods=['post'])
     def reorder(self, request):

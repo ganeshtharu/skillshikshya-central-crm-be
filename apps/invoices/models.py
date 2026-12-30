@@ -56,6 +56,10 @@ class Invoice(models.Model):
     class Meta:
         db_table = 'invoices'
         ordering = ['-created_at']
+        permissions = [
+            ('resend_invoice', 'Can email an invoice again'),
+            ('cancel_invoice', 'Can cancel an invoice'),
+        ]
 
     def __str__(self):
         return f'{self.invoice_number} ({self.type})'

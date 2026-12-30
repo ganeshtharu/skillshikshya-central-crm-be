@@ -1,4 +1,4 @@
-"""Settings › Orbit chat. Admins only.
+"""Settings › Orbit chat. Staff, or the right orbitchat.change_orbitchatsettings.
 
 GET shows the account (never the password), the switch and the last run.
 PUT saves the account (a blank password keeps the saved one); DELETE removes the account and turns the switch off.
@@ -10,9 +10,10 @@ from dataclasses import replace
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import IsAdminUser
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from apps.global_config.permissions import screen
 from apps.orbitchat.client import orbitchat_config, run_test
 from apps.orbitchat.models import OrbitChatContact, OrbitChatSettings
 from apps.orbitchat.serializers import OrbitChatSettingsSerializer, OrbitChatTestSerializer
@@ -44,7 +45,7 @@ def _payload():
 
 
 @api_view(['GET', 'PUT', 'DELETE'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('orbitchat.change_orbitchatsettings')])
 def orbitchat_settings(request):
     if request.method == 'GET':
         return Response(_payload())
@@ -71,7 +72,7 @@ def orbitchat_settings(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('orbitchat.change_orbitchatsettings')])
 def test_orbitchat(request):
     """Sign in with the account as typed (or the saved one) and read the newest contacts."""
     serializer = OrbitChatTestSerializer(data=request.data)
@@ -89,7 +90,7 @@ def test_orbitchat(request):
 
 
 @api_view(['POST', 'DELETE'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('orbitchat.change_orbitchatsettings')])
 def orbitchat_switch(request):
     """POST turns the sync on from now; DELETE turns it off."""
     row = OrbitChatSettings.load()
@@ -109,7 +110,7 @@ def orbitchat_switch(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('orbitchat.change_orbitchatsettings')])
 def check_now(request):
     """Run the sync now (contacts from the last 2 days, never before the switch went on)."""
     result = run_sync()

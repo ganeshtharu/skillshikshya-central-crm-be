@@ -1,47 +1,30 @@
-from django.contrib.auth.models import Permission
-from django.db.models import Q
-from rest_framework import viewsets
-from rest_framework.permissions import IsAdminUser
-from rest_framework import mixins
+from rest_framework import mixins, viewsets
+from rest_framework.decorators import action
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
+from apps.account import rights
 from apps.account.serializers.permission_serializer import PermissionSerializer
 from apps.global_config.pagination import CustomPagination
-from apps.global_config.permissions import ReadRights, STAFF
+from apps.global_config.permissions import ReadRights
+
+# Who edits roles needs the list of rights to pick from.
+ROLE_EDITORS = ('auth.add_group', 'auth.change_group')
 
 
 class PermissionViewSet(ReadRights, mixins.ListModelMixin, viewsets.GenericViewSet):
-    read_perm = STAFF
-    # The rights the role screen offers. Roles themselves are admin-only, so
-    # rights on roles and permissions would do nothing and are left out.
-    # Of certificates only Issue early, Choose Google Chat notices and Delete: giving and
-    # cancelling them use the enrollment rights. Certificate templates have all four rights.
-    queryset = Permission.objects.select_related('content_type').filter(Q(content_type__model__in=[
-        'user',
-        'course',
-        'leadsource', 'campaign', 'leadstatus', 'leadpriority',
-        'leadtag', 'learningmode', 'institution',
-        'province', 'city', 'lead', 'leadcourseinterest',
-        'enrollment', 'payment', 'leadcall', 'leadactivity',
-        'followup', 'leaddocument', 'notification',
-        'student', 'studentdocument',
-        'coursebatch', 'batch', 'batchcost', 'batchclosing',
-        'installment', 'paymentplan', 'adjustment', 'invoice',
-        'voicenote', 'teamslicence', 'teamsaccount', 'emailtemplate', 'leadaction', 'sector',
-        'mentor', 'visit', 'training', 'expense',
-        # OTJ (apps.otj): partners, their batches, members and partner payments.
-        'partner', 'otjbatch', 'otjmember', 'otjpayment',
-        # Saved SMS / WhatsApp texts, and Settings › Automations.
-        'messagetemplate', 'automation',
-        # Certificate designs (apps.course CertificateTemplate).
-        'certificatetemplate',
-    ]) | Q(
-        # Sending SMS and WhatsApp (apps.lead.messaging); the other message rights do nothing.
-        content_type__app_label='lead', codename__in=['send_sms', 'send_whatsapp'],
-    ) | Q(content_type__app_label='course', codename__in=['issue_early', 'choose_chat_notices', 'delete_certificate']) | Q(
-        # Bucket list: anyone works their own tasks; these see or change everyone's.
-        content_type__app_label='tasks', codename__in=['view_all_tasks', 'change_all_tasks'],
-    )).exclude(
-        content_type__app_label='auth',
-    ).exclude(codename='move_branch')
+    """The rights Settings › Roles offers (apps.account.rights).
+
+    GET permissions/          every right, paged, each with its section, group title, label and description
+    GET permissions/grouped/  the same, as the Roles screen shows them: sections › groups › rights
+    """
+
+    read_perm = ROLE_EDITORS
+    queryset = rights.offered().order_by('content_type__app_label', 'content_type__model', 'id')
     serializer_class = PermissionSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAuthenticated]
     pagination_class = CustomPagination
+
+    @action(detail=False, methods=['get'], pagination_class=None)
+    def grouped(self, request):
+        return Response({'sections': rights.grouped()})

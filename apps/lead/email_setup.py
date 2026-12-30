@@ -1,4 +1,5 @@
-"""Email templates › Automatic and Design: admins only.
+"""Email templates › Automatic and Design: staff, or global_config.change_autoemail
+(Automatic) and global_config.change_emaildesign (Design); preview takes either.
 
 GET emails/automatic/            every automatic email: on or off, its words, CC and variables
 PUT emails/automatic/<kind>/     save one (words equal to the built-in ones stay built in)
@@ -12,9 +13,10 @@ from django.core.mail import EmailMultiAlternatives
 from django.db import transaction
 from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import IsAdminUser
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from apps.global_config.permissions import screen
 from apps.global_config.email_design import FIELDS, NETWORKS, as_dict, design, design_with, saved_design
 from apps.global_config.mailer import _from_address, error_text, organisation, render_email
 from apps.global_config.models import EmailDesign, EmailLog
@@ -308,13 +310,13 @@ def _draft_design(data):
 
 
 @api_view(['GET'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_autoemail')])
 def automatic_list(request):
     return Response(auto_emails.all_payloads())
 
 
 @api_view(['PUT'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_autoemail')])
 def automatic_save(request, kind):
     spec = _kind_or_404(kind)
     body = AutoEmailSerializer(data=request.data)
@@ -329,7 +331,7 @@ def automatic_save(request, kind):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_autoemail')])
 def automatic_reset(request, kind):
     spec = _kind_or_404(kind)
     row = auto_emails.settings_for(kind)
@@ -346,7 +348,7 @@ def automatic_reset(request, kind):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_autoemail')])
 def automatic_test(request, kind):
     """Send the email to me, filled with example values."""
     _kind_or_404(kind)
@@ -371,7 +373,7 @@ def automatic_test(request, kind):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen(('global_config.change_autoemail', 'global_config.change_emaildesign'))])
 def preview(request):
     body = PreviewSerializer(data=request.data)
     body.is_valid(raise_exception=True)
@@ -405,7 +407,7 @@ def _design_payload():
 
 
 @api_view(['GET', 'PUT'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('global_config.change_emaildesign')])
 def design_settings(request):
     if request.method == 'GET':
         return Response(_design_payload())

@@ -11,7 +11,8 @@ from django.db.models.functions import Lower
 from django.utils import timezone
 from apps.workspace.context import workspace_for_new_row, workspace_or_default
 from apps.workspace.scoping import (
-    ByEnquiry, ByEnrollment, ByLead, ByPaymentPlan, ByTraining, WorkspaceManager, workspace_field,
+    ByEnquiry, ByEnrollment, ByEnrollmentCourse, ByLead, ByPaymentPlan, ByTraining, WorkspaceManager,
+    workspace_field,
 )
 
 
@@ -408,6 +409,7 @@ class Lead(models.Model):
             ('assign_self', 'Can assign themselves to a lead'),
             ('transfer_lead', 'Can move a lead to another workspace'),
             ('export_lead', 'Can export leads'),
+            ('purge_lead', 'Can delete leads for good'),
         ]
         indexes = [
             models.Index(fields=['phone'], name='lead_phone_idx'),
@@ -784,7 +786,9 @@ class EnquiryStageChange(models.Model):
 
 
 class Enrollment(models.Model):
-    objects = ByLead()
+    # The workspace of the course: a student moved to another workspace leaves
+    # their enrollments, payments and invoices here (apps.lead.transfer).
+    objects = ByEnrollmentCourse()
 
     class Status(models.TextChoices):
         PENDING = 'pending', 'Pending'
@@ -836,6 +840,9 @@ class Enrollment(models.Model):
     repeat_of = models.ForeignKey(
         'self', on_delete=models.PROTECT, null=True, blank=True, related_name='repeats',
     )
+    # A repeat seat of someone who enrolled before the CRM (the old sheet on
+    # Ledger says Enrolled): no first enrollment here, no fee, no payments.
+    ledger_repeat = models.BooleanField(default=False)
     # Made by Change course from this older enrollment. What was paid there
     # counts here as a credit (Adjustment kind credit).
     changed_from = models.ForeignKey(
@@ -919,7 +926,7 @@ class Enrollment(models.Model):
 
     @property
     def is_repeat(self):
-        return self.repeat_of_id is not None
+        return self.repeat_of_id is not None or self.ledger_repeat
 
     @property
     def remaining_amount(self):
@@ -2465,10 +2472,17 @@ class MessageBatch(models.Model):
         DONE = 'done', 'Done'
         CANCELLED = 'cancelled', 'Cancelled'
 
+    class Source(models.TextChoices):
+        BULK = 'bulk', 'Bulk send'
+        REMINDER = 'reminder', 'Payment reminder'
+
     channel = models.CharField(max_length=10, choices=[('sms', 'SMS'), ('whatsapp', 'WhatsApp')])
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.RUNNING)
+    source = models.CharField(max_length=10, choices=Source.choices, default=Source.BULK)
     # As written, with its {{variables}}; each message has its own filled text.
     text = models.TextField()
+    # Who was picked but got nothing, as [{id, name, reason}], for the sends history.
+    skipped = models.JSONField(default=list, blank=True)
     gap_min = models.PositiveIntegerField(default=0)
     gap_max = models.PositiveIntegerField(default=0)
     # When the next message is due; null when none is left.
@@ -2485,6 +2499,36 @@ class MessageBatch(models.Model):
 
     def __str__(self):
         return f'{self.get_channel_display()} batch {self.pk} ({self.status})'
+
+
+class EmailBatch(models.Model):
+    """One bulk email (Leads, Students, batch sheet, Dues…): the emails it queued
+    are global_config.EmailLog rows with batch = this, for the sends history."""
+
+    workspace = workspace_field()
+    objects = WorkspaceManager()
+
+    # As written, with its {{variables}}; each email has its own filled copy.
+    subject = models.CharField(max_length=255)
+    body = models.TextField()
+    template = models.ForeignKey(
+        'lead.EmailTemplate', on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    # Addresses typed in besides the people picked.
+    extra_emails = models.JSONField(default=list, blank=True)
+    # Who was picked but got nothing, as [{id, name, reason}].
+    skipped = models.JSONField(default=list, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'lead_email_batches'
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f'Bulk email {self.pk}: {self.subject}'
 
 
 class Message(models.Model):

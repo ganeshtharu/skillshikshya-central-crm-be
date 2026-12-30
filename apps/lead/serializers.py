@@ -381,8 +381,8 @@ class EnrollmentSerializer(serializers.ModelSerializer):
         exclude = ['branch']
         extra_kwargs = {'agreed_amount': {'required': False}}
         read_only_fields = [
-            # Made only by Add repeat and Change course.
-            'repeat_of', 'changed_from',
+            # Made only by Add repeat, Repeat from Ledger and Change course.
+            'repeat_of', 'ledger_repeat', 'changed_from',
             # The student is linked by Confirm enrollment, never by hand, and
             # the seat changes only through the seat actions.
             'lead', 'student', 'current_batch',
@@ -882,10 +882,16 @@ class TransferSerializer(serializers.Serializer):
 
     Without `counselor` each lead keeps its counselor when they can open the
     other workspace; null leaves the leads with none. dry_run=true only says
-    what would happen, and needs no note.
+    what would happen, and needs no note. From the student lists, send
+    `students` (student ids) instead of, or with, `leads`: each means its lead.
     """
 
-    leads = serializers.ListField(child=serializers.IntegerField(min_value=1), min_length=1, max_length=200)
+    leads = serializers.ListField(
+        child=serializers.IntegerField(min_value=1), max_length=200, required=False, default=list,
+    )
+    students = serializers.ListField(
+        child=serializers.IntegerField(min_value=1), max_length=200, required=False, default=list,
+    )
     workspace = serializers.SlugRelatedField(slug_field='slug', queryset=Workspace.objects.all())
     counselor = serializers.PrimaryKeyRelatedField(
         queryset=User.objects.filter(is_active=True), allow_null=True, required=False,
@@ -897,7 +903,20 @@ class TransferSerializer(serializers.Serializer):
         from apps.lead.transfer import can_open
         from apps.workspace.context import current_workspace_id
 
+        from apps.student.models import Student
+
         user = self.context['request'].user
+        if data['students']:
+            found = dict(Student.objects.filter(pk__in=data['students']).values_list('pk', 'lead_id'))
+            if set(found) != set(data['students']):
+                raise ValidationError({'students': ['Some of these students are not here.']})
+            if None in found.values():
+                raise ValidationError({'students': ['A student without a lead can’t move.']})
+            data['leads'] = list(dict.fromkeys(data['leads'] + [found[pk] for pk in data['students']]))
+        if not data['leads']:
+            raise ValidationError({'leads': ['Pick the leads or students to move.']})
+        if len(data['leads']) > 200:
+            raise ValidationError({'leads': ['At most 200 at a time.']})
         workspace = data['workspace']
         if not can_open(user, workspace):
             raise ValidationError({'workspace': [f'You cannot open {workspace.name}.']})
@@ -908,7 +927,7 @@ class TransferSerializer(serializers.Serializer):
             raise ValidationError({'counselor': [f'{counselor.name} cannot open {workspace.name}.']})
         data['note'] = data['note'].strip()
         if not data['dry_run'] and not data['note']:
-            raise ValidationError({'note': ['Write why the lead moves.']})
+            raise ValidationError({'note': ['Write why they move.']})
         return data
 
 
@@ -1104,6 +1123,8 @@ class LedgerLeadSerializer(serializers.ModelSerializer):
     ledger_source = serializers.SerializerMethodField()
     otj = serializers.SerializerMethodField()
     is_student = serializers.BooleanField(source='is_converted', read_only=True)
+    # The sheet says Enrolled: they can repeat a batch with no payment (POST leads/{id}/ledger-repeat/).
+    can_repeat = serializers.SerializerMethodField()
 
     class Meta:
         model = Lead
@@ -1111,8 +1132,11 @@ class LedgerLeadSerializer(serializers.ModelSerializer):
             'id', 'reference_number', 'full_name', 'phone', 'secondary_phone', 'email', 'address',
             'primary_course', 'primary_course_name', 'assigned_counselor', 'assigned_counselor_name',
             'heard_from', 'custom_data', 'created_at', 'ledger_at', 'ledger_date', 'ledger_source', 'otj',
-            'is_student', 'sheet', 'sheet_rows_count',
+            'is_student', 'sheet', 'sheet_rows_count', 'can_repeat',
         ]
+
+    def get_can_repeat(self, obj):
+        return any(row.enrollment_status.strip().lower() == 'enrolled' for row in obj.sheet_rows.all())
 
     def get_ledger_source(self, obj):
         from apps.lead.ledger import on_ledger
@@ -1879,13 +1903,30 @@ class SendEmailSerializer(EmailTextSerializer):
     to = serializers.EmailField(required=False, allow_blank=True)
 
 
+def typed_in(attrs, field, read, limit, *, what, one, dry_run):
+    """Read the addresses or numbers typed in `field` (comma separated text, or a
+    list) with read(); the bad ones refuse a real send and are listed by a dry run."""
+    raw = attrs.get(field) or ''
+    if not isinstance(raw, (str, list)):
+        raise ValidationError({field: ['Type them separated by commas.']})
+    good, bad = read(raw)
+    if len(good) > limit:
+        raise ValidationError({field: [f'At most {limit} extra {what} at a time.']})
+    if bad and not dry_run:
+        raise ValidationError({field: [f'Not a valid {one}: {", ".join(bad)}.']})
+    attrs[field], attrs[f'{field}_invalid'] = good, bad
+    return attrs
+
+
 class BulkEmailSerializer(EmailTextSerializer):
     """Who gets the email: lead ids, and/or (from the student lists, requirement 15)
-    student ids or enrollment ids, which mean their leads. At most 200 people in all."""
+    student ids or enrollment ids, which mean their leads. At most 200 people in all.
+    extra_emails: addresses typed in besides them ("a@x.com, b@y.com", or a list)."""
 
     leads = serializers.ListField(child=serializers.IntegerField(), required=False, default=list)
     students = serializers.ListField(child=serializers.IntegerField(), required=False, default=list)
     enrollments = serializers.ListField(child=serializers.IntegerField(), required=False, default=list)
+    extra_emails = serializers.JSONField(required=False, default='')
     dry_run = serializers.BooleanField(required=False, default=False)
 
     def validate_leads(self, value):
@@ -1897,10 +1938,12 @@ class BulkEmailSerializer(EmailTextSerializer):
         return value
 
     def validate(self, attrs):
-        from apps.lead.lead_mail import BULK_LIMIT, people_to_leads
+        from apps.lead.lead_mail import BULK_LIMIT, EXTRA_LIMIT, people_to_leads, read_emails
 
-        if not (attrs['leads'] or attrs['students'] or attrs['enrollments']):
-            raise ValidationError({'leads': 'Pick at least one person.'})
+        typed_in(attrs, 'extra_emails', read_emails, EXTRA_LIMIT, what='email addresses', one='email address',
+                 dry_run=attrs.get('dry_run'))
+        if not (attrs['leads'] or attrs['students'] or attrs['enrollments'] or attrs['extra_emails']):
+            raise ValidationError({'leads': 'Pick at least one person, or type an email address.'})
         attrs['leads'], attrs['no_lead'] = people_to_leads(attrs['leads'], attrs['students'], attrs['enrollments'])
         if len(attrs['leads']) > BULK_LIMIT:
             raise ValidationError({'leads': f'Pick at most {BULK_LIMIT} people at a time.'})

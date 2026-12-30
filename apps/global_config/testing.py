@@ -3,8 +3,11 @@ from django.contrib.auth.models import Permission
 
 
 def give_rights(user, *rights):
-    """Give a user rights by 'app.codename'. Returns a fresh copy, as the old one caches rights."""
+    """Give a user rights by 'app.codename'. Returns a fresh copy, as the old one caches rights.
+    A tuple (a read rule that takes any one of its rights) gives the first."""
     for right in rights:
+        if isinstance(right, (tuple, list)):
+            right = right[0]
         app_label, codename = right.split('.')
         user.user_permissions.add(
             Permission.objects.get(content_type__app_label=app_label, codename=codename),

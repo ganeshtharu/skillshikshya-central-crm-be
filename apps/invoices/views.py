@@ -3,7 +3,7 @@ from django.shortcuts import get_object_or_404
 
 from rest_framework import generics, status
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
 
@@ -15,7 +15,7 @@ from apps.invoices.serializers import (
 )
 from apps.invoices.services import cancel_invoice as cancel_invoice_service
 from apps.lead.serializers import ReasonSerializer
-from apps.global_config.permissions import ReadRights
+from apps.global_config.permissions import ReadRights, screen
 
 
 class InvoiceListAPIView(ReadRights, generics.ListAPIView):
@@ -63,7 +63,7 @@ class StudentInvoiceListAPIView(InvoiceListAPIView):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('invoices.resend_invoice')])
 def resend_invoice(request, pk):
     invoice = get_object_or_404(
         Invoice.objects.select_related('enrollment', 'student'), pk=pk,
@@ -89,7 +89,7 @@ def resend_invoice(request, pk):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('invoices.cancel_invoice')])
 def cancel_invoice(request, pk):
     """Cancel a wrong invoice with a reason. Invoices are never edited or deleted."""
     invoice = get_object_or_404(Invoice, pk=pk)

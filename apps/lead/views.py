@@ -737,7 +737,13 @@ class LeadViewSet(ReadRights, viewsets.ModelViewSet):
         if self.action == 'assign_me':
             return [IsAuthenticated(), needs('lead.assign_self')()]
         if self.action == 'transfer':
-            return [IsAuthenticated(), needs('lead.transfer_lead')()]
+            # Leads need transfer_lead, students transfer_student (apps.lead.transfer.why_not).
+            return [IsAuthenticated(), needs_any('lead.transfer_lead', 'student.transfer_student')()]
+        if self.action == 'purge':
+            return [IsAuthenticated(), needs('lead.purge_lead')()]
+        if self.action == 'ledger_repeat':
+            # A new enrollment that takes a seat: the same rights as Enroll.
+            return [IsAuthenticated(), needs('lead.add_enrollment')(), needs('lead.change_enrollment')()]
         if self.action in ['send_email', 'bulk_email', 'send_syllabus']:
             return [IsAuthenticated(), needs('lead.send_email')()]
         if self.action in [
@@ -833,6 +839,26 @@ class LeadViewSet(ReadRights, viewsets.ModelViewSet):
         )
         page = self.paginate_queryset(leads)
         return self.get_paginated_response(LedgerLeadSerializer(page, many=True).data)
+
+    @action(detail=True, methods=['post'], url_path='ledger-repeat')
+    def ledger_repeat(self, request, pk=None):
+        """Someone the old sheet shows as Enrolled repeats a batch, with no payment.
+
+        Body: {"batch", "shift"?, "reason"?, "started_on"?}. Makes a confirmed
+        repeat enrollment with a fee of 0 (201), and the lead becomes a student.
+        See services.add_ledger_repeat.
+        """
+        from apps.lead.serializers import EnrollmentSerializer, SeatActionSerializer
+
+        lead = self.get_object()
+        body = SeatActionSerializer(data=request.data, needs_batch=True, needs_reason=False)
+        body.is_valid(raise_exception=True)
+        data = body.validated_data
+        repeat = services.add_ledger_repeat(
+            lead, data['batch'], user=request.user, reason=data.get('reason', ''),
+            on=data.get('started_on'), shift=data.get('shift'),
+        )
+        return Response(EnrollmentSerializer(Enrollment.objects.get(pk=repeat.pk)).data, status=status.HTTP_201_CREATED)
 
     @action(detail=False, methods=['get'], url_path='ledger/export')
     def ledger_export(self, request):
@@ -1107,12 +1133,12 @@ class LeadViewSet(ReadRights, viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'])
     def transfer(self, request):
-        """Move leads (at most 200) to another workspace, with a note (apps.lead.transfer).
+        """Move leads or students (at most 200) to another workspace, with a note (apps.lead.transfer).
 
         dry_run=true says, for each lead, whether it can move, the counselor it
-        would keep, and a lead of the same phone already in that workspace.
-        Otherwise the leads that can move do, together, and the others are
-        listed with the reason.
+        would keep, a lead of the same phone already in that workspace, and for
+        a student what stays in this workspace. Otherwise the leads that can
+        move do, together, and the others are listed with the reason.
         """
         from apps.lead import transfer as moving
 
@@ -1136,9 +1162,12 @@ class LeadViewSet(ReadRights, viewsets.ModelViewSet):
             for lead in leads:
                 match = moving.same_phone(lead, workspace)
                 keeps = lead.assigned_counselor if moving.can_open(lead.assigned_counselor, workspace) else None
+                student = moving.is_student(lead)
                 rows.append({
                     'id': lead.pk, 'name': lead.display_name, 'reference_number': lead.reference_number,
-                    'reason': moving.why_not(lead),
+                    'reason': moving.why_not(lead, request.user),
+                    'is_student': student,
+                    'stays_behind': moving.stays_behind(lead) if student else None,
                     'counselor': who(lead.assigned_counselor),
                     'counselor_stays': lead.assigned_counselor_id is None or keeps is not None,
                     'same_phone': {'id': match.pk, 'name': match.display_name} if match else None,
@@ -1149,7 +1178,7 @@ class LeadViewSet(ReadRights, viewsets.ModelViewSet):
         twins = moving._Twins(workspace)
         with transaction.atomic():
             for lead in leads:
-                reason = moving.why_not(lead)
+                reason = moving.why_not(lead, request.user)
                 if reason:
                     skipped.append({'id': lead.pk, 'name': lead.display_name, 'reason': reason})
                     continue
@@ -1177,14 +1206,22 @@ class LeadViewSet(ReadRights, viewsets.ModelViewSet):
         # Students picked on a student list who have no lead: listed, not emailed.
         no_lead = data['no_lead']
         if data['dry_run']:
-            return Response({**lead_mail.check_bulk(
+            check = lead_mail.check_bulk(
                 leads, request.user, subject=data.get('subject', ''), body=data.get('body', ''),
-            ), 'no_lead': no_lead})
+                extra_emails=data['extra_emails'],
+            )
+            check['extra_emails']['invalid'] = data['extra_emails_invalid']
+            return Response({**check, 'no_lead': no_lead})
         result = lead_mail.send_to_leads(
             leads, request.user, subject=data['subject'], body=data['body'], template=data.get('template'),
+            extra_emails=data['extra_emails'],
+            also_skipped=[{'id': row['id'], 'name': row['name'], 'reason': 'No lead', 'student': True}
+                          for row in no_lead],
         )
-        result['skipped'] += [{'id': row['id'], 'name': row['name'], 'reason': 'No lead', 'student': True}
-                              for row in no_lead]
+        from apps.lead.send_history import email_batch_payload
+
+        batch = result.pop('batch')
+        result['batch'] = email_batch_payload(batch, request) if batch else None
         return Response(result, status=status.HTTP_201_CREATED)
 
     @action(detail=False, methods=['post'], url_path='bulk-message')
@@ -1217,14 +1254,11 @@ class LeadViewSet(ReadRights, viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'])
     def purge(self, request, pk=None):
-        if not request.user.is_staff:
-            return Response(
-                {'detail': 'Only staff members can permanently delete leads.'},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+        """Delete a lead for good: staff, or the right lead.purge_lead. Only a lead of the open workspace."""
         from apps.lead.purge import purge_refusal, purge_lead
+        from apps.workspace.scoping import in_current_workspace
 
-        lead = Lead._base_manager.filter(pk=pk).first()
+        lead = Lead._base_manager.filter(in_current_workspace(), pk=pk).first()
         if not lead:
             return Response({'detail': 'Lead not found.'}, status=status.HTTP_404_NOT_FOUND)
         refusal = purge_refusal(lead)

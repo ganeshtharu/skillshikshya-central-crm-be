@@ -389,7 +389,7 @@ def batch_students(batch):
     kinds = dict(Placement.Kind.choices)
 
     def section(e):
-        if e.repeat_of_id:
+        if e.is_repeat:
             return 'repeat'
         return {JoinType.JRP: 'jrp', JoinType.OTJ: 'otj'}.get(e.join_type, 'students')
 
@@ -398,8 +398,9 @@ def batch_students(batch):
         return {
             'join_type': e.join_type,
             'section': section(e),
-            'is_repeat': e.repeat_of_id is not None,
+            'is_repeat': e.is_repeat,
             'repeat_of': e.repeat_of_id,
+            'ledger_repeat': e.ledger_repeat,
             'home_enrollment': home.pk,
             'home_batch': home.batch_id,
             'home_batch_name': home.batch.name if home.batch_id else None,
@@ -745,7 +746,7 @@ def issue_fee_invoice(enrollment, *, user, email=True):
 
     # A repeat seat has no fee of its own, and an OTJ fee is billed to the
     # partner (apps.otj), so neither gets a fee invoice.
-    if enrollment.repeat_of_id or enrollment.join_type == JoinType.OTJ:
+    if enrollment.is_repeat or enrollment.join_type == JoinType.OTJ:
         return None
     if enrollment.invoices.filter(type='enrollment', status='active').exists():
         return None
@@ -802,6 +803,8 @@ def payment_refusal(enrollment, amount, *, pending_too=True, leave_out=None):
     payments still pending count as on their way; leave_out is a pending
     payment being confirmed now.
     """
+    if enrollment.ledger_repeat:
+        return 'This is a repeat seat of someone who enrolled before the CRM: it takes no payments.'
     if enrollment.repeat_of_id:
         home = enrollment.repeat_of
         return (
@@ -1120,6 +1123,8 @@ def add_adjustment(enrollment, *, kind, amount, reason, user):
     enrollment = _lock(enrollment)
     if kind not in Adjustment.BY_HAND:
         raise ActionRefused('This kind of money entry is made only by Change course.')
+    if enrollment.ledger_repeat:
+        raise ActionRefused('This is a repeat seat of someone who enrolled before the CRM: it takes no money entries.')
     if enrollment.repeat_of_id:
         raise ActionRefused('This is a repeat seat. Money entries go on the first enrollment.')
     balance_before = enrollment.remaining_amount
@@ -1395,6 +1400,50 @@ def add_repeat(enrollment, batch, *, user, reason='', on=None, shift=None):
     return repeat
 
 
+def ledger_enrolled(lead):
+    """True when the old sheet (Ledger) says this person enrolled: a sheet row's
+    enrollment status is "Enrolled"."""
+    from apps.lead.models import LeadSheetRow
+
+    return LeadSheetRow._base_manager.filter(lead=lead, enrollment_status__iexact='enrolled').exists()
+
+
+@transaction.atomic
+def add_ledger_repeat(lead, batch, *, user, reason='', on=None, shift=None):
+    """Seat someone who enrolled before the CRM (Ledger: the sheet says Enrolled)
+    in a batch again, as a repeat: a confirmed enrollment marked ledger_repeat,
+    with a fee of 0, so no invoice and no payments. The lead becomes a student
+    (made from the lead the first time), like a confirmed enrollment.
+    """
+    from apps.lead.models import Lead
+
+    lead = Lead._base_manager.select_for_update(of=('self',)).get(pk=lead.pk)
+    if lead.is_deleted:
+        raise ActionRefused('This lead is in the recycle bin.')
+    if not ledger_enrolled(lead):
+        raise ActionRefused('Only someone the old sheet shows as Enrolled can repeat from Ledger.')
+    course = batch.course
+    if live_enrollments_of_course(lead.pk, course.pk).exists():
+        raise ActionRefused(
+            f'They already have a {course.name} enrollment. Use Repeat on that enrollment instead.'
+        )
+    reason = (reason or '').strip() or f'Repeats {course.name} in {batch.name} (enrolled before the CRM).'
+    repeat = Enrollment.objects.create(
+        lead=lead, course=course, ledger_repeat=True, enrollment_date=timezone.localdate(),
+        status=Enrollment.Status.CONFIRMED, listed_fee=0, agreed_amount=0, branch=lead.branch,
+        created_by=user, updated_by=user, confirmed_at=timezone.now(), remarks=reason,
+    )
+    student, _created = student_for_lead(lead, enrollment=repeat, user=user)
+    Enrollment.objects.filter(pk=repeat.pk).update(student=student)
+    repeat.student = student
+    batch = _take_seat(repeat, batch, kind=Placement.Kind.JOIN, reason=reason, user=user, on=on, shift=shift)
+    EnrollmentHistory.record(
+        enrollment=repeat, action=EnrollmentHistory.Action.REPEAT, reason=reason, performed_by=user,
+        before={}, after={'batch': _code(batch), 'ledger': True},
+    )
+    return repeat
+
+
 def live_enrollments_of_course(lead_id, course_id, *, exclude=None):
     """The lead's first (not repeat) enrollments of the course that are pending or live."""
     rows = Enrollment.objects.filter(
@@ -1471,7 +1520,7 @@ def change_course(
     old course as money we owe the student.
     """
     old = _lock(enrollment)
-    if old.repeat_of_id:
+    if old.is_repeat:
         raise ActionRefused(
             'This is a repeat seat. Cancel it, or change the course on the first enrollment.'
         )

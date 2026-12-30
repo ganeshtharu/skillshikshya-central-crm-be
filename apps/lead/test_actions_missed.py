@@ -293,8 +293,9 @@ class AssignYourselfTests(FlowTestCase):
 
     def test_the_roles_screen_lists_it(self):
         self._as(self.admin)
-        names = {p['name'] for p in self.client.get('/api/permissions/', {'page_size': 1000}).data['results']}
-        self.assertIn('Can assign themselves to a lead', names)
-        self.assertIn('Can change lead action', names)
+        sections = self.client.get('/api/permissions/grouped/').data['sections']
+        names = {r['perm'] for s in sections for g in s['groups'] for r in g['rights']}
+        self.assertIn('lead.assign_self', names)
+        self.assertIn('lead.change_leadaction', names)
 
 

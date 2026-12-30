@@ -5,7 +5,7 @@ from django.db.models import Prefetch
 from rest_framework import generics, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.filters import SearchFilter, OrderingFilter
-from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
 
@@ -18,7 +18,7 @@ from apps.callminutes.serializers import (
 )
 from apps.callminutes.services import add_minutes
 from apps.global_config.pagination import CustomPagination
-from apps.global_config.permissions import OPEN, ReadRights, STAFF, reads
+from apps.global_config.permissions import OPEN, ReadRights, can, reads, screen
 
 DEFAULT_NESTED_LIMIT = 10
 
@@ -32,9 +32,13 @@ class BalanceOrdering(OrderingFilter):
 
 MAX_NESTED_LIMIT = 50
 
+# Staff, or a role with it, see everyone's call minutes; adding minutes is
+# callminutes.add_callminutestransaction.
+SEE_ALL = 'callminutes.view_callminutestransaction'
+
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAuthenticated, screen('callminutes.add_callminutestransaction')])
 def add_call_minutes(request, user_id):
     target = get_object_or_404(User, pk=user_id)
     amount = request.data.get('amount')
@@ -55,10 +59,10 @@ def add_call_minutes(request, user_id):
 
 
 class CallMinutesTransactionListView(ReadRights, generics.ListAPIView):
-    read_perm = STAFF
+    read_perm = SEE_ALL
     serializer_class = CallMinutesTransactionSerializer
     pagination_class = CustomPagination
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
         return (
@@ -69,8 +73,8 @@ class CallMinutesTransactionListView(ReadRights, generics.ListAPIView):
 
 
 class CallMinutesLogView(ReadRights, generics.ListAPIView):
-    """Call minutes history: staff see everyone's (?user= narrows it to one
-    person), everyone else sees their own."""
+    """Call minutes history: staff and users with "See everyone's call minutes"
+    see everyone's (?user= narrows it to one person), everyone else sees their own."""
     read_perm = OPEN
     serializer_class = CallMinutesTransactionSerializer
     pagination_class = CustomPagination
@@ -81,7 +85,7 @@ class CallMinutesLogView(ReadRights, generics.ListAPIView):
 
     def get_queryset(self):
         qs = CallMinutesTransaction.objects.select_related('user', 'created_by', 'call__lead')
-        if not self.request.user.is_staff:
+        if not can(self.request.user, SEE_ALL):
             return qs.filter(user=self.request.user)
         return qs
 
@@ -100,11 +104,11 @@ def my_call_minutes(request):
 
 
 class CallBalanceListView(ReadRights, generics.ListAPIView):
-    """Staff-only: every active user's call balance with recent activity."""
-    read_perm = STAFF
+    """Every active user's call balance with recent activity."""
+    read_perm = SEE_ALL
     serializer_class = UserCallBalanceSerializer
     pagination_class = CustomPagination
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsAuthenticated]
     filter_backends = [SearchFilter, BalanceOrdering]
     search_fields = ['name', 'email']
     ordering_fields = ['name', 'email', 'balance_seconds']

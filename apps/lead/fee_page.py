@@ -146,7 +146,7 @@ def fee_summary(enrollment):
 @throttle_classes([FeePageThrottle])
 def fee_page(request, code):
     enrollment = enrollment_for(code)
-    with use_workspace(enrollment.lead.workspace_id):
+    with use_workspace(enrollment.course.workspace_id):
         return Response(fee_summary(enrollment))
 
 
@@ -168,7 +168,7 @@ def fee_document(request, code, number):
     )
     if invoice is None:
         raise Http404
-    with use_workspace(enrollment.lead.workspace_id):
+    with use_workspace(enrollment.course.workspace_id):
         response = HttpResponse(invoice_pdf(invoice), content_type='application/pdf')
     response['Content-Disposition'] = f'inline; filename="{invoice.invoice_number}.pdf"'
     response['X-Robots-Tag'] = 'noindex'

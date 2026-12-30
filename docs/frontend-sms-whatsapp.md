@@ -107,6 +107,8 @@ Where: add "Send SMS" and "Send WhatsApp" next to "Send email" on the lead sheet
 
 ## 4. Many people (bulk)
 
+> **New:** numbers typed in besides the people picked (`extra_numbers`), the people skipped and the source (`bulk` / `reminder`) kept with each send, and the history of past sends. See `frontend-send-extras-and-history.md`.
+
 ### 4.1 Check while writing (`dry_run`)
 
 ```
@@ -185,7 +187,7 @@ GET /api/message-batches/{id}/
 - **Who got it:** `GET /api/messages/?batch={id}&page_size=100`, filter `status=failed` to list the failures with their `error`.
 - **Stop:** `POST /api/message-batches/{id}/cancel/` → `200 {"cancelled": 40, "batch": {...}}`.
   - Messages not sent yet become `cancelled`; those already sent stay sent.
-  - Only who started it, or an admin, may stop it (`can_cancel`); others get 403.
+  - Only who started it, an admin, or a role with "Stop anyone’s send" (`lead.change_messagebatch`, see `frontend-permissions.md`) may stop it (`can_cancel`); others get 403.
   - Ask "Stop sending? 40 people won't get it."
 
 ---

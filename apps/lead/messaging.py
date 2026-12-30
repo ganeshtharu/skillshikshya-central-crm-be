@@ -36,7 +36,7 @@ from django.db.models import Count, Q
 from django.utils import timezone
 
 from apps.global_config.integrations import sms_config, whatsapp_config
-from apps.lead.lead_mail import BULK_LIMIT, BY_KEY, fill, used_keys, values_for
+from apps.lead.lead_mail import BULK_LIMIT, BY_KEY, blank_for_typed, fill, used_keys, values_for, values_for_nobody
 from apps.lead.models import Message, MessageBatch, ReminderLog
 
 logger = logging.getLogger(__name__)
@@ -340,16 +340,47 @@ def send_one(lead, me, *, channel, text, to='', source=Source.MANUAL):
 # Bulk ---------------------------------------------------------------------------
 
 
-def check_bulk(leads, me, *, channel, text):
+# Numbers typed in besides the people picked, at most this many.
+EXTRA_LIMIT = 50
+_SPLIT_NUMBERS = re.compile(r'[,;\n]+')
+
+
+def read_numbers(channel, raw):
+    """Numbers typed in, comma separated (or a list): (the good ones as sent,
+    each once; the ones that aren't a number for this channel, as typed)."""
+    parts = raw if isinstance(raw, (list, tuple)) else _SPLIT_NUMBERS.split(raw or '')
+    good, bad = [], []
+    for part in parts:
+        part = str(part).strip()
+        if not part:
+            continue
+        number = number_for(channel, part)
+        if not number:
+            bad.append(part)
+        elif number not in good:
+            good.append(number)
+    return good, bad
+
+
+def _typed_numbers(people, extra_numbers):
+    """The typed-in numbers that aren't already a picked person's."""
+    taken = {number for _lead, number in people}
+    return [number for number in extra_numbers if number not in taken]
+
+
+def check_bulk(leads, me, *, channel, text, extra_numbers=()):
     """What a bulk send would do: how many get it, who has no number, how many
-    leads lack each variable used, and (SMS) the most SMS one message takes."""
+    leads lack each variable used, and (SMS) the most SMS one message takes.
+    Typed-in numbers count too; the lead's variables are blank in theirs."""
     keys = [k for k in used_keys(text) if k in BY_KEY]
-    no_phone, missing = [], {}
+    no_phone, missing, people = [], {}, []
     sending = parts = 0
     for lead in leads:
-        if not lead_number(lead, channel):
+        number = lead_number(lead, channel)
+        if not number:
             no_phone.append({'id': lead.id, 'name': lead.display_name})
             continue
+        people.append((lead, number))
         sending += 1
         values = values_for(lead, me, keys)
         for key in keys:
@@ -357,13 +388,21 @@ def check_bulk(leads, me, *, channel, text):
                 missing[key] = missing.get(key, 0) + 1
         if channel == SMS and text:
             parts = max(parts, sms_parts(fill(text, values, html=False).strip()))
+    typed = _typed_numbers(people, extra_numbers)
+    if typed and channel == SMS and text:
+        parts = max(parts, sms_parts(fill(text, values_for_nobody(me, keys), html=False).strip()))
     return {
         'channel': channel,
         'ready': ready(channel),
-        'sending': sending,
+        'sending': sending + len(typed),
         'no_phone': no_phone,
         'missing': [{'key': k, 'label': BY_KEY[k].label, 'leads': n} for k, n in missing.items()],
         'sms_parts': parts if channel == SMS else None,
+        'extra_numbers': {
+            'sending': typed,
+            'already_picked': len(extra_numbers) - len(typed),
+            'blank': blank_for_typed(text) if typed else [],
+        },
     }
 
 
@@ -372,9 +411,11 @@ def estimate_seconds(count, gap_min, gap_max):
     return max(count - 1, 0) * (gap_min + gap_max) // 2
 
 
-def start_batch(leads, me, *, channel, text, gap_min, gap_max):
-    """Queue one message per lead with a number, as one batch, and start sending.
-    Returns (batch or None when nobody has a number, skipped [{id, name, reason}])."""
+def start_batch(leads, me, *, channel, text, gap_min, gap_max, extra_numbers=(), also_skipped=()):
+    """Queue one message per lead with a number, and one per typed-in number
+    (extra_numbers, from read_numbers) that isn't a picked lead's, as one batch,
+    and start sending. `also_skipped` ([{id, name, reason}]) is kept with the
+    batch's own skipped. Returns (batch or None when nobody gets one, skipped)."""
     skipped, people = [], []
     for lead in leads:
         number = lead_number(lead, channel)
@@ -382,26 +423,39 @@ def start_batch(leads, me, *, channel, text, gap_min, gap_max):
             people.append((lead, number))
         else:
             skipped.append({'id': lead.id, 'name': lead.display_name, 'reason': NO_NUMBER[channel]})
-    if not people:
+    skipped += list(also_skipped)
+    typed = _typed_numbers(people, extra_numbers)
+    if not (people or typed):
         return None, skipped
+    nobody = values_for_nobody(me, used_keys(text))
     with transaction.atomic():
-        batch = open_batch(channel=channel, text=text, gap_min=gap_min, gap_max=gap_max, created_by=me)
+        batch = open_batch(
+            channel=channel, text=text, gap_min=gap_min, gap_max=gap_max, created_by=me, skipped=skipped,
+        )
         Message.objects.bulk_create([
             Message(
                 workspace_id=batch.workspace_id, channel=channel, to_phone=number,
                 text=message_text(text, lead, me), lead=lead, batch=batch, created_by=me, source=Source.BULK,
             )
             for lead, number in people
+        ] + [
+            # A number typed in: no lead, so the lead's variables are blank.
+            Message(
+                workspace_id=batch.workspace_id, channel=channel, to_phone=number,
+                text=fill(text, nobody, html=False).strip(), batch=batch, created_by=me, source=Source.BULK,
+            )
+            for number in typed
         ])
         start_sending(batch)
     return batch, skipped
 
 
-def open_batch(*, channel, text, gap_min=GAP_DEFAULT[0], gap_max=GAP_DEFAULT[1], created_by=None):
+def open_batch(*, channel, text, gap_min=GAP_DEFAULT[0], gap_max=GAP_DEFAULT[1], created_by=None,
+               source=MessageBatch.Source.BULK, skipped=()):
     """A new bulk send, its messages still to be added; start_sending() then sends them."""
     return MessageBatch.objects.create(
         channel=channel, text=text, gap_min=gap_min, gap_max=gap_max,
-        next_send_at=timezone.now(), created_by=created_by,
+        next_send_at=timezone.now(), created_by=created_by, source=source, skipped=list(skipped),
     )
 
 

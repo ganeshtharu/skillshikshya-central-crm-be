@@ -111,6 +111,8 @@ POST /api/enrollments/send-reminders/     { "enrollments": [101, 102, 103] }    
 
 ## 15. Email from every list of students
 
+> **New:** addresses typed in besides the people picked (`extra_emails`), and each bulk email kept as one send with a history (`GET /api/email-batches/`). See `frontend-send-extras-and-history.md`.
+
 **Backend:** `POST /api/leads/bulk-email/` now takes students and enrollments as well as leads. Each student or enrollment means its lead, and a person picked twice gets one email.
 
 ```

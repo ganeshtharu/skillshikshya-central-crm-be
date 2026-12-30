@@ -310,8 +310,12 @@ class EnrollmentFilter(django_filters.FilterSet):
             'join_type': ['exact', 'in'],
         }
 
-    # ?is_repeat=true: repeat seats only; false: first enrollments only.
-    is_repeat = django_filters.BooleanFilter(field_name='repeat_of', lookup_expr='isnull', exclude=True)
+    # ?is_repeat=true: repeat seats only (Ledger repeats too); false: first enrollments only.
+    is_repeat = django_filters.BooleanFilter(method='filter_is_repeat')
+
+    def filter_is_repeat(self, queryset, name, value):
+        repeats = Q(repeat_of__isnull=False) | Q(ledger_repeat=True)
+        return queryset.filter(repeats) if value else queryset.exclude(repeats)
 
 
 class PaymentFilter(django_filters.FilterSet):
