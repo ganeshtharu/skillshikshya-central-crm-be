@@ -1,6 +1,11 @@
+import csv
+from zoneinfo import ZoneInfo
 from datetime import datetime, timedelta
 from decimal import Decimal
 
+from django.db.models import Avg
+from django.db.models.functions import TruncDate
+from django.http import StreamingHttpResponse
 from django.db import transaction
 from django.db.models import Count, F, Max, OuterRef, Prefetch, Q, Subquery, Sum
 from django.db.models.functions import Coalesce, Greatest
@@ -68,6 +73,7 @@ from apps.workspace.context import current_workspace_id
 from apps.global_config.permissions import IsStaffOrHasPermission, OPEN, ReadRights, can, needs, needs_any
 from apps.lead.followup_owner import check_owner, record, snapshot
 from apps.lead.followup_time import reminder_for
+from apps.callminutes.utils import format_duration
 
 # Left out of a lead row's last activity: calls have their own column, the rest are the system's.
 
@@ -1418,46 +1424,301 @@ class GlobalPaymentViewSet(ReadRights, viewsets.ReadOnlyModelViewSet):
         return Response({'count': totals['count'], 'successful_total': str(totals['successful'])})
 
 
+
+class Echo:
+    """A file-like object that returns whatever is written to it."""
+    def write(self, value):
+        return value
+
+
 class GlobalCallViewSet(ReadRights, viewsets.ReadOnlyModelViewSet):
-    """Flat, cross-lead call log. Newest calls first by default."""
+    """Cross-lead call log, analytics and CSV export."""
+
     read_perm = 'lead.view_leadcall'
     queryset = LeadCall.objects.none()
     serializer_class = GlobalCallSerializer
     pagination_class = CustomPagination
-    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+
+    filter_backends = [
+        DjangoFilterBackend,
+        SearchFilter,
+        OrderingFilter,
+    ]
     filterset_class = GlobalCallFilter
+
     search_fields = [
-        'caller', 'phone_number', 'outcome', 'notes', 'lead__full_name',
+        'caller',
+        'phone_number',
+        'outcome',
+        'notes',
+        'lead__full_name',
         'lead__reference_number',
     ]
-    ordering_fields = ['call_timestamp', 'duration_seconds', 'created_at']
+
+    ordering_fields = [
+        'call_timestamp',
+        'duration_seconds',
+        'created_at',
+    ]
     ordering = ['-call_timestamp']
 
+    NEPAL_TZ = ZoneInfo('Asia/Kathmandu')
+
     def get_queryset(self):
-        return LeadCall.objects.select_related(
-            'lead', 'created_by', 'recording',
+        """
+        Branch isolation applies only to this Calls resource.
+
+        Staff:
+          - All branches by default.
+          - ?branch_id=X narrows the result.
+
+        Non-staff:
+          - Always restricted to their own branch.
+          - A supplied branch_id cannot override this restriction.
+
+        Existing no-branch behavior is deliberately preserved:
+        users with branch_id=None are not newly restricted here.
+        """
+        queryset = LeadCall.objects.select_related(
+            'lead',
+            'created_by',
         )
+
+        user = self.request.user
+
+        if user.is_staff:
+            branch_id = self.request.query_params.get('branch_id')
+            if branch_id:
+                queryset = queryset.filter(branch_id=branch_id)
+        elif user.branch_id is not None:
+            queryset = queryset.filter(branch_id=user.branch_id)
+
+        return queryset
+
+    def get_permissions(self):
+        if self.action in ['list', 'retrieve', 'summary', 'export']:
+            return [IsAuthenticated()]
+        return [IsAuthenticated(), IsStaffOrHasPermission()]
 
     @action(detail=False, methods=['get'])
     def summary(self, request):
-        """Totals for the calls the same filters pick: count, talk time, in/out."""
-        calls = self.filter_queryset(self.get_queryset()).order_by()
-        totals = calls.aggregate(
-            calls=Count('id'),
-            talk_seconds=Coalesce(Sum('duration_seconds'), 0),
-            inbound=Count('id', filter=Q(direction=LeadCall.Direction.INBOUND)),
-            outbound=Count('id', filter=Q(direction=LeadCall.Direction.OUTBOUND)),
-            leads=Count('lead', distinct=True),
-        )
-        totals['average_seconds'] = (
-            round(totals['talk_seconds'] / totals['calls']) if totals['calls'] else 0
-        )
-        return Response(totals)
+        """
+        GET /api/calls/summary/
 
-    def get_permissions(self):
-        if self.action in ['list', 'retrieve', 'summary']:
-            return [IsAuthenticated()]
-        return [IsAuthenticated(), IsStaffOrHasPermission()]
+        Uses exactly the same filters and branch restrictions as the list.
+        """
+        calls = self.filter_queryset(
+            self.get_queryset()
+        ).order_by()
+
+        totals = calls.aggregate(
+            total_calls=Count('id'),
+            total_seconds=Coalesce(Sum('duration_seconds'), 0),
+            inbound=Count(
+                'id',
+                filter=Q(direction=LeadCall.Direction.INBOUND),
+            ),
+            outbound=Count(
+                'id',
+                filter=Q(direction=LeadCall.Direction.OUTBOUND),
+            ),
+            connected_calls=Count(
+                'id',
+                filter=Q(duration_seconds__gt=0),
+            ),
+            avg_seconds=Coalesce(Avg('duration_seconds'), 0.0),
+        )
+
+        total_calls = totals['total_calls']
+        total_seconds = totals['total_seconds'] or 0
+
+        totals['avg_seconds'] = round(totals['avg_seconds'] or 0)
+        totals['connect_rate'] = (
+            round(totals['connected_calls'] / total_calls, 4)
+            if total_calls else 0
+        )
+
+        hours, remainder = divmod(total_seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+
+        totals['total_formatted'] = (
+            f'{hours:02d}:{minutes:02d}:{seconds:02d}'
+        )
+
+        # Group dates in Nepal time, not the database's UTC timezone.
+        by_day = (
+            calls
+            .annotate(
+                date=TruncDate(
+                    'call_timestamp',
+                    tzinfo=self.NEPAL_TZ,
+                )
+            )
+            .values('date')
+            .annotate(
+                calls=Count('id'),
+                seconds=Coalesce(Sum('duration_seconds'), 0),
+            )
+            .order_by('date')
+        )
+
+
+
+        # Top 10 callers by number of calls.
+        by_caller = (
+            calls
+            .values('caller', 'phone_number')
+            .annotate(
+                calls=Count('id'),
+                seconds=Coalesce(Sum('duration_seconds'), 0),
+            )
+            .order_by('-calls', '-seconds')[:10]
+        )
+        return Response({
+    # Original summary fields (backward compatibility)
+            'calls': totals['total_calls'],
+            'talk_seconds': total_seconds,
+            'leads': calls.values('lead_id').distinct().count(),
+            'average_seconds': totals['avg_seconds'],
+
+            # Analytics summary
+            'total_calls': totals['total_calls'],
+            'inbound': totals['inbound'],
+            'outbound': totals['outbound'],
+            'total_seconds': total_seconds,
+            'total_formatted': totals['total_formatted'],
+            'avg_seconds': totals['avg_seconds'],
+            'connected_calls': totals['connected_calls'],
+            'connect_rate': totals['connect_rate'],
+
+            # Daily analytics in Nepal time
+            'by_day': [
+            {
+            'date': row['date'].isoformat(),
+            'calls': row['calls'],
+            'seconds': row['seconds'],
+            }
+            for row in by_day
+    ],
+
+    # Top callers
+    'top_callers': [
+        {
+            'caller': row['caller'],
+            'phone_number': row['phone_number'],
+            'calls': row['calls'],
+            'seconds': row['seconds'],
+        }
+        for row in by_caller
+    ],
+})
+
+    @action(detail=False, methods=['get'])
+    def export(self, request):
+        """
+        GET /api/calls/export/
+
+        Streams all matching records, regardless of pagination.
+        """
+
+        calls = self.filter_queryset(
+            self.get_queryset()
+        ).order_by('-call_timestamp')
+
+        headers = [
+            'Date & time (NPT)',
+            'Direction',
+            'Lead',
+            'Reference',
+            'Phone',
+            'Caller',
+            'Logged by',
+            'Duration (MM:SS)',
+            'Seconds',
+            'Outcome',
+            'Notes',
+            'Recording',
+        ]
+
+        def safe_cell(value):
+            """
+            Prevent spreadsheet formula injection.
+
+            Prefix dangerous text with an apostrophe so Excel/Sheets
+            treats it as plain text.
+            """
+            if value is None:
+                return ''
+
+            value = str(value)
+
+            if value.lstrip().startswith(('=', '+', '-', '@')):
+                return "'" + value
+
+            return value
+
+        def generate_rows():
+            writer = csv.writer(Echo())
+
+            # UTF-8 BOM allows Excel to recognize Nepali text correctly.
+            yield '\ufeff'
+            yield writer.writerow(headers)
+
+            for call in calls.iterator(chunk_size=1000):
+                local_timestamp = call.call_timestamp.astimezone(
+                    self.NEPAL_TZ
+                )
+
+                lead = call.lead
+                created_by = call.created_by
+
+                # row = [
+                #     local_timestamp.strftime('%Y-%m-%d %H:%M:%S'),
+                #     call.direction,
+                #     lead.display_name if lead else '',
+                #     lead.reference_number if lead else '',
+                #     call.phone_number,
+                #     call.caller,
+                #     created_by.name if created_by else 'Unknown',
+                #     format_duration(call.duration_seconds or 0),
+                #     call.duration_seconds or 0,
+                #     call.outcome or '',
+                #     safe_cell(call.notes),
+                #     call.recording_url or '',
+                # ]
+                row = [
+                    safe_cell(local_timestamp.strftime('%Y-%m-%d %H:%M:%S')),
+                    safe_cell(call.direction),
+                    safe_cell(lead.display_name if lead else ''),
+                    safe_cell(lead.reference_number if lead else ''),
+                    safe_cell(call.phone_number),
+                    safe_cell(call.caller),
+                    safe_cell(created_by.name if created_by else 'Unknown'),
+                    safe_cell(format_duration(call.duration_seconds or 0)),
+                    call.duration_seconds or 0,
+                    safe_cell(call.outcome or ''),
+                    safe_cell(call.notes or ''),
+                    safe_cell(call.recording_url or ''),
+                ]
+
+                yield writer.writerow(row)
+
+
+
+        filename = (
+            f"calls-{datetime.now(self.NEPAL_TZ).date().isoformat()}.csv"
+        )
+
+        response = StreamingHttpResponse(
+            generate_rows(),
+            content_type='text/csv; charset=utf-8',
+        )
+        response['Content-Disposition'] = (
+            f'attachment; filename="{filename}"'
+        )
+        response['Cache-Control'] = 'no-store'
+
+        return response
 
 
 class NotificationViewSet(ReadRights, viewsets.ModelViewSet):
@@ -2121,7 +2382,7 @@ class PaymentViewSet(ReadRights, viewsets.ModelViewSet):
         return Response(InvoiceSerializer(receipt).data, status=201)
 
 
-class AdjustmentViewSet(ReadRights, 
+class AdjustmentViewSet(ReadRights,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
     mixins.CreateModelMixin,
@@ -2719,7 +2980,7 @@ def check_counselor(lead, user):
     })
 
 
-class VoiceNoteViewSet(ReadRights, 
+class VoiceNoteViewSet(ReadRights,
     mixins.ListModelMixin, mixins.CreateModelMixin, mixins.RetrieveModelMixin,
     mixins.DestroyModelMixin, viewsets.GenericViewSet,
 ):
@@ -2787,7 +3048,7 @@ class VoiceNoteViewSet(ReadRights,
         return response
 
 
-class TeamsLicenceViewSet(ReadRights, 
+class TeamsLicenceViewSet(ReadRights,
     mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet,
 ):
     """Teams licences given to students.
